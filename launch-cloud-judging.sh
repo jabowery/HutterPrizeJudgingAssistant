@@ -46,6 +46,8 @@ launch_dir=""
 launch_record=""
 launch_phase=setup
 workflow_attempted=false
+ssh_logout_protection=unverified
+protected_instance_id=""
 
 usage() {
   cat <<'EOF'
@@ -131,6 +133,8 @@ write_launch_record() {
   {
     echo "launch_phase=$launch_phase"
     echo "workflow_attempted=$workflow_attempted"
+    echo "ssh_logout_protection=$ssh_logout_protection"
+    echo "protected_instance_id=$protected_instance_id"
     echo "instance_name=$instance_name"
     echo "project=$project"
     echo "zone=$selected_zone"
@@ -655,6 +659,15 @@ tmux_command=(
   --log "$remote_log"
   -- "${judging_command[@]}"
 )
+# A detached tmux pane can still belong to the SSH user's systemd manager.
+# Check retained hosts too, before the timed workflow starts.
+protected_instance_id="$(gcloud compute instances describe "$instance_name" "${project_args[@]}" \
+  --zone="$selected_zone" --format='value(id)')" || die "could not identify the cloud instance"
+[[ "$protected_instance_id" =~ ^[1-9][0-9]*$ ]] || die "invalid cloud instance ID"
+ssh_remote 'sudo -n loginctl enable-linger "$(id -un)" && test "$(loginctl show-user "$(id -u)" -p Linger --value)" = yes' \
+  'Protecting the workflow from the last SSH logout' \
+  || die "could not verify SSH logout protection; judging was not started"
+ssh_logout_protection=verified
 echo "Starting the judging workflow in tmux ($tmux_session)..." >&2
 launch_phase=starting
 workflow_attempted=true

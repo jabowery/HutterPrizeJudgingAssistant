@@ -16,6 +16,7 @@ cat > "$test_root/bin/gcloud" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$TEST_GCLOUD_LOG"
 case "$*" in
+  *'instances describe'*) echo 12345 ;;
   *'--command=if sudo -n true'*'tar -C '*)
     if [[ "${TEST_CORRUPT:-false}" == true ]]; then echo 'bad download'; else cat "$TEST_BUNDLE"; fi ;;
   *OPERATOR_ATTENTION:*) echo 'OPERATOR_ATTENTION: phase=compression reason=test' ;;
@@ -40,6 +41,8 @@ tmux_socket=hutter-prize-fixture
 tmux_session=fixture
 launch_phase=started
 workflow_attempted=true
+ssh_logout_protection=verified
+protected_instance_id=12345
 remote_results=/home/operator/Results/cloud-run-original
 remote_log=/home/operator/Results/cloud-run-original/workflow.log
 EOF
@@ -111,7 +114,9 @@ cat > "$test_root/bin/gcloud" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 printf '%s\n' "$*" >> "$TEST_GCLOUD_LOG"
-if [[ "$1 $2" == 'compute scp' ]]; then
+if [[ "$1 $2 $3" == 'compute instances describe' ]]; then
+  echo 12345
+elif [[ "$1 $2" == 'compute scp' ]]; then
   args=("$@")
   source_file="${args[-2]}" destination="${args[-1]#*:}"
   if [[ "$destination" == "$TEST_REMOTE_HOME/"* ]]; then
@@ -125,6 +130,7 @@ elif [[ "$1 $2" == 'compute ssh' ]]; then
     'printf "%s\n" "$HOME"') echo "$TEST_REMOTE_HOME" ;;
     sha256sum\ *) sha256sum -- "${command_text#sha256sum }" ;;
     *rev-parse\ HEAD*) printf '%040d\n' 1 ;;
+    *enable-linger*) [[ "${TEST_FAIL_LINGER:-false}" != true ]] || exit 59 ;;
     *'sudo bash '*bootstrap*) [[ "${TEST_FAIL_BOOTSTRAP:-false}" != true ]] || exit 55 ;;
     *fetch-enwik9-*) echo 159b85351e5f76e60cbe32e04c677847a9ecba3adc79addab6f4c6c7aa3744bc ;;
     *hutter-prize-tmux-*)
@@ -160,6 +166,7 @@ export TEST_REMOTE_HOME="$test_root/remote" TEST_REPO="$repo" TEST_TMUX_COMMAND=
 record="$(find "$repo/Results" -name launch.env -print -quit)"
 [[ -n "$record" ]] || fail 'launcher did not save the run record'
 grep -qx 'launch_phase=started' "$record"
+grep -qx 'ssh_logout_protection=verified' "$record"
 grep -q '^remote_results=.*/Results/cloud-run-' "$record"
 grep -q -- '--results.*Results/cloud-run-' "$TEST_TMUX_COMMAND" || fail 'remote run scope not passed to orchestrator'
 grep -q '^Run commands:' "$test_root/launch.stdout" || fail 'launcher did not direct operator to saved commands'
@@ -179,4 +186,12 @@ grep -qx 'workflow_attempted=false' "$failed_record"
 grep -q 'Run commands and connection details:' "$test_root/failed.stderr"
 "$(dirname "$failed_record")/status.sh" > "$test_root/setup-status"
 grep -q 'Cloud setup: setup_failed' "$test_root/setup-status"
+if TEST_FAIL_LINGER=true "$repo/launch-cloud-judging.sh" --compression-only \
+    --project example-project --instance-name hpja-no-linger "$test_root/entry" \
+    > "$test_root/linger.stdout" 2> "$test_root/linger.stderr"; then
+  fail 'workflow launched despite failed logout protection'
+fi
+failed_record="$(grep -l '^instance_name=hpja-no-linger$' "$repo"/Results/*/launch.env)"
+grep -qx 'ssh_logout_protection=unverified' "$failed_record"
+grep -qx 'workflow_attempted=false' "$failed_record"
 echo 'cloud run control tests passed (simulated gcloud; no billable infrastructure)'

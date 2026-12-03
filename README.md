@@ -183,10 +183,23 @@ latest run under `Results/`.
 The overview shows stage verdicts, last observed wall time and projections,
 operator-attention notices, and explicitly labelled submitted versus rebuilt
 artifacts. A copied results tree is a snapshot, not confirmation that a cloud
-process is still running. New runs record the orchestrator lifecycle in
-`judging-state.env`; live worker samples include their age. Older runs use
-completed stage evidence and last-recorded workflow-log telemetry. No status
-query changes the run, executes contestant code, or transfers archives.
+process is still running. At the bottom of each refresh, read **Worker now** on
+the compression and decompression rows. `RUNNING` means Docker observed a
+non-zombie contestant process in that attempt’s container, even if there is
+no output file or ETA yet. `NOT RUNNING` means the container has exited or
+been removed; `UNKNOWN` means the watcher could not verify the process.
+`NO ATTEMPT RECORDED` means there is no worker attempt to check for that
+stage. The separate **Recorded result** column stays blank (—) until there
+is a result. A live orchestrator alone does not establish worker liveness.
+
+Before starting tmux on a new or reused cloud host, the launcher enables and
+verifies systemd user lingering so that the last SSH logout does not tear
+down the runner. The updated watcher requires a launch record with that
+verification and checks the VM's numeric ID before opening SSH, so a reused
+instance name cannot silently redirect the watch. Unsuccessful polls report
+UNKNOWN. Previously saved helpers are not updated in place. For an older launch without verified logout
+protection, inspect from an already-open guest shell, or use the VM's
+Observability chart without SSH (CPU usage does not identify a process).
 
 The high-level report includes size accounting and record improvement,
 Geekbench score and time allowance, measured wall and CPU times, formal peak

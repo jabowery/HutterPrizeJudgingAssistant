@@ -16,7 +16,7 @@ Options:
   --remote-results DIR   Cloud Results directory (default: ~/HutterPrizeJudgingAssistant/Results)
   --launch-record FILE   Use connection details from a saved launch.env record
   --log FILE             Explicit workflow log, useful for older runs
-  --watch SECONDS        Refresh repeatedly (e.g. --watch 60)
+  --watch SECONDS        Refresh liveness and progress (cloud: use a logout-protected launch record)
   --report-only          Print only verdicts, measurements, sizes and checksums
   -h, --help             Show this help
 
@@ -34,7 +34,7 @@ value() {
   [[ -f "$1" && -r "$1" && ! -L "$1" ]] || return 0
   awk -v key="$2" 'index($0, key "=") == 1 {print substr($0, length(key)+2); exit}' "$1"
 }
-instance= zone= project= remote_results= launch_record= log= interval= root= positional=false
+instance= zone= project= remote_results= launch_record= log= interval= root= positional=false protected_id=
 report_only=false
 while (( $# )); do
   case "$1" in
@@ -70,21 +70,99 @@ if [[ -n "$instance" ]]; then
     || usage_error "--instance requires valid --zone and --project"
   [[ "$positional" == false ]] || usage_error "use --remote-results for cloud paths"
   command -v gcloud >/dev/null || usage_error "gcloud is not installed"
+  if [[ -n "$interval" || -n "$launch_record" ]]; then
+    protected_id="$(value "$launch_record" protected_instance_id)"
+    if [[ ! "$protected_id" =~ ^[1-9][0-9]*$ || "$(value "$launch_record" ssh_logout_protection)" != verified ]]; then
+      printf 'Live check %s: UNKNOWN — SSH logout protection not recorded. No SSH session opened. Use the VM Observability chart or check inside an already-open guest session.\n' \
+        "$(date -u +%FT%TZ)" >&2
+      exit 2
+    fi
+  fi
 elif [[ -n "$zone$project$remote_results$launch_record" ]]; then
   usage_error "cloud options require --instance or a valid --launch-record"
 fi
 
 latest_file() {
   [[ -d "$1" ]] || return 0
-  find -P "$1" -type f -name "$2" -print 2>/dev/null | LC_ALL=C sort | tail -n1
+  { find -P "$1" -type f -name "$2" -print 2>/dev/null || :; } | LC_ALL=C sort | tail -n1
 }
 emit_env() {
   printf '@%s\n' "$1"
   [[ -r "$2" && ! -L "$2" ]] && cat -- "$2"
   return 0
 }
+
+# Called on the execution host, including when this script is streamed over
+# SSH. Never exec in a container or trust a log/mtime to identify a process.
+worker_liveness() {
+  local dir="$1" id info state init mountpoint uid rows count present
+  local idfile="$dir/container-id"
+  if [[ ! -f "$idfile" || -L "$idfile" || ! -r "$idfile" ]] ||
+      ! IFS= read -r id < "$idfile" || [[ ! "$id" =~ ^[a-f0-9]{64}$ ]]; then
+    echo 'UNKNOWN (no usable container ID for this attempt)'; return
+  fi
+  if ! info="$(timeout 5 docker container inspect --format \
+      '{{.State.Status}} {{.State.Pid}} {{range .Mounts}}{{if eq .Destination "/work/report"}}{{.Source}}{{end}}{{end}}' \
+      "$id" 2>/dev/null)"; then
+    if present="$(timeout 5 docker container ls -aq --no-trunc --filter "id=$id" 2>/dev/null)" && [[ -z "$present" ]]; then
+      echo 'NOT RUNNING (this attempt’s container is gone)'
+    else
+      echo 'UNKNOWN (Docker inspection unavailable)'
+    fi
+    return
+  fi
+  read -r state init mountpoint <<< "$info"
+  if [[ "$mountpoint" != "$dir/report" ]]; then
+    echo 'UNKNOWN (container does not match this evidence directory)'; return
+  fi
+  case "$state" in
+    paused) echo 'PAUSED (Docker)'; return ;;
+    created) echo 'NOT STARTED (container created)'; return ;;
+    exited|dead) echo "NOT RUNNING (container $state)"; return ;;
+    running) ;;
+    *) echo 'UNKNOWN (container transitioning)'; return ;;
+  esac
+  # docker top reports host UIDs. Translate contestant UID 65532 in case
+  # Docker uses a user namespace. Exclude zombies and the trusted supervisor.
+  if [[ "$init" =~ ^[1-9][0-9]*$ ]] &&
+      uid="$(awk '$1 <= 65532 && 65532-$1 < $3 {printf "%.0f", $2+65532-$1; exit}' \
+        "/proc/$init/uid_map" 2>/dev/null)" && [[ "$uid" =~ ^[0-9]+$ ]] &&
+      rows="$(timeout 5 docker top "$id" -eo pid,uid:12,stat 2>/dev/null)" &&
+      count="$(awk -v uid="$uid" '
+        NR==1 {if ($1!="PID" || $2!="UID" || $3!="STAT") exit 1; header=1; next}
+        $1 ~ /^[0-9]+$/ && $2==uid && $3 ~ /^[RSDITtWPK]/ {n++}
+        END {if (!header) exit 1; print n+0}' <<< "$rows")"; then
+    if (( count )); then
+      if (( count == 1 )); then echo 'RUNNING (1 contestant process observed)'
+      else printf 'RUNNING (%s contestant processes observed)\n' "$count"; fi
+    else
+      echo 'NO CONTESTANT PROCESS OBSERVED (container running; may be starting or finishing)'
+    fi
+  else
+    echo 'UNKNOWN (container running, contestant process not verified)'
+  fi
+}
+
+phase_liveness() {
+  local attempt="$1" same_host="$2" id
+  if [[ -z "$attempt" ]]; then echo 'NO ATTEMPT RECORDED'; return; fi
+  if [[ "$same_host" != true ]]; then echo 'UNKNOWN (snapshot; not verified on the execution host)'; return; fi
+  local -a workers=()
+  for id in "$attempt"/*/container-id; do
+    [[ ! -f "$id" || -L "${id%/*}" ]] || workers+=("${id%/*}")
+  done
+  case "${#workers[@]}" in
+    0) echo 'UNKNOWN (attempt recorded; no container ID available)' ;;
+    1) worker_liveness "${workers[0]}" ;;
+    *) echo 'UNKNOWN (more than one worker identity in this attempt)' ;;
+  esac
+}
+
 local_snapshot() {
   local selected="${root:-./Results}" parent state lifecycle observation pid ticks current_boot
+  local host_matches=false procstat procstate
+  local -A attempts=() activity=()
+  local phases=(submitted-decompression compression generated-decompression)
   local phase file run_dir sample candidate best_sample live_file pointer
   local worker_dir metric package_file archive_name digest role artifact
   [[ -d "$selected" && "$selected" != *$'\n'* ]] || usage_error "invalid results directory: $selected"
@@ -94,7 +172,7 @@ local_snapshot() {
   fi
   if [[ -z "$selected" ]]; then
     if [[ -n "$log" && -f "$log" && ! -L "$log" ]]; then
-      printf 'No judging stage results recorded yet; a workflow log is present. Process activity is not confirmed.\n'
+      printf 'No judging stage results recorded yet; a workflow log is present.\nLive process check — %s: UNKNOWN (no run identity yet)\n' "$(date -u +%FT%TZ)"
       return 0
     fi
     usage_error "no full judging runs found"
@@ -103,23 +181,43 @@ local_snapshot() {
   parent="$(dirname -- "$selected")"
   state="$selected/judging-state.env"
   lifecycle="$(value "$state" lifecycle)"
-  observation='Snapshot / last recorded evidence; process activity is not confirmed'
+  observation='UNKNOWN (snapshot; process activity is not confirmed)'
+  current_boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" || current_boot=
+  if [[ -n "$current_boot" && "$(value "$state" host_boot_id)" == "$current_boot" ]]; then
+    host_matches=true
+  fi
   if [[ "$lifecycle" == exited ]]; then
-    observation="Orchestrator exited (code $(value "$state" exit_code))"
-  elif [[ "$lifecycle" == running ]]; then
+    local exit_code
+    exit_code="$(value "$state" exit_code)"
+    [[ "$exit_code" =~ ^[0-9]+$ ]] || exit_code=unknown
+    observation="EXITED (recorded code $exit_code)"
+  elif [[ "$lifecycle" == running && "$host_matches" == true ]]; then
     pid="$(value "$state" orchestrator_pid)"
     ticks="$(value "$state" orchestrator_start_ticks)"
-    current_boot="$(< /proc/sys/kernel/random/boot_id)"
-    if [[ "$pid" =~ ^[1-9][0-9]*$ && "$ticks" =~ ^[0-9]+$ \
-        && "$(value "$state" host_boot_id)" == "$current_boot" \
-        && -r "/proc/$pid/stat" \
-        && "$(awk '{print $22}' "/proc/$pid/stat")" == "$ticks" ]]; then
-      observation='Orchestrator is active on this host'
+    if [[ "$pid" =~ ^[1-9][0-9]*$ && "$ticks" =~ ^[0-9]+$ ]]; then
+      if procstat="$(cat "/proc/$pid/stat" 2>/dev/null)"; then
+        procstat="${procstat##*) }" # Skip PID and (comm), which can contain spaces.
+        read -r procstate _ <<< "$procstat"
+        if [[ "$procstate" == [ZXx] || "$(awk '{print $20}' <<< "$procstat")" != "$ticks" ]]; then
+          observation='NOT RUNNING (recorded process exited or PID reused)'
+        else
+          observation="ALIVE (PID $pid verified on this host)"
+        fi
+      else
+        observation='NOT CONFIRMED (recorded PID missing or unreadable on this host)'
+      fi
     fi
   fi
-  if [[ "$report_only" != true ]]; then
-    printf 'Run: %s\nObservation: %s\n' "$selected" "$observation"
-  fi
+  [[ "$report_only" == true ]] || printf 'Run: %s\n' "$selected"
+  for phase in "${phases[@]}"; do
+    attempts[$phase]=""
+    if [[ -d "$selected/$phase" && ! -L "$selected/$phase" ]]; then
+      attempts[$phase]="$(find -P "$selected/$phase" -mindepth 1 -maxdepth 1 -type d -print | LC_ALL=C sort | tail -n1)"
+    fi
+    if [[ "$report_only" != true ]]; then
+      activity[$phase]="$(phase_liveness "${attempts[$phase]}" "$host_matches")"
+    fi
+  done
   {
     emit_env state "$state"
     emit_env final "$selected/final.env"
@@ -139,12 +237,9 @@ local_snapshot() {
     [[ ! -f "$selected/storage-preflight/summary.env" ]] || printf 'storage-preflight=DONE\n'
     [[ ! -f "$selected/host-security.env" ]] || printf 'host-security=DONE\n'
     [[ -z "$(latest_file "$selected/submission-package" package.env)" ]] || printf 'submission-package=DONE\n'
-    for phase in submitted-decompression compression generated-decompression; do
+    for phase in "${phases[@]}"; do
       # Select the latest attempt, not an earlier cancelled or restarted worker.
-      run_dir=""
-      if [[ -d "$selected/$phase" ]]; then
-        run_dir="$(find -P "$selected/$phase" -mindepth 1 -maxdepth 1 -type d -print | LC_ALL=C sort | tail -n1)"
-      fi
+      run_dir="${attempts[$phase]}"
       if [[ "$phase" == compression ]]; then
         file="$(latest_file "$run_dir" compression.env)"
         emit_env "$phase" "$file"
@@ -155,7 +250,6 @@ local_snapshot() {
           awk -F '\t' 'NR > 1 && NF >= 2 {print "status=" $2}' "$file"
         fi
       fi
-      [[ -z "$run_dir" ]] || printf 'attempt=recorded\n'
       file="$(latest_file "$run_dir" gnu_time_elapsed_seconds)"
       if [[ -r "$file" ]]; then printf 'completed_wall_seconds=%s\n' "$(< "$file")"; fi
       worker_dir="${file%/*}"
@@ -229,7 +323,10 @@ local_snapshot() {
       printf '@log\n'
       awk '/^STATUS: / {for(i=1;i<=NF;i++) if($i ~ /^output=/) {split($i,a,"="); last[a[2]]=$0}} END {for(k in last) print last[k]}' "$file"
     fi
-  } | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C awk -v now="$(date +%s)" -v report_only="$report_only" '
+  } | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C awk -v now="$(date +%s)" -v report_only="$report_only" \
+    -v orchestrator="$observation" -v checked_at="$(date -u +%FT%TZ)" \
+    -v submitted="${activity[submitted-decompression]-}" -v compressor="${activity[compression]-}" \
+    -v generated="${activity[generated-decompression]-}" '
     function hms(n, sign) { sign=n<0?"-":""; n=int(n<0?-n:n); return sprintf("%s%02d:%02d:%02d",sign,int(n/3600),int(n%3600/60),n%60) }
     function numeric(n) {return n ~ /^[0-9]+([.][0-9]+)?$/}
     function bytes(n) {return numeric(n) ? n " bytes" : "not recorded"}
@@ -322,23 +419,9 @@ local_snapshot() {
     index($0,"=") {p=index($0,"="); data[section,substr($0,1,p-1)]=substr($0,p+1)}
     END {
       if(report_only=="true") {critical_report(); exit}
-      print "Stage                          State"
       stages[1]="storage-preflight"; stages[2]="host-security"; stages[3]="submission-package";
       stages[4]="calibration"; stages[5]="dependencies"; stages[6]="build";
       stages[7]="submitted-decompression"; stages[8]="compression"; stages[9]="generated-decompression"
-      for(i=1;i<=9;i++) {
-        s=stages[i]; status=data[s,"status"]
-        if(i<=6) status=data["stage",s]
-        if(status=="") status="NOT_RECORDED"
-        if(s=="submitted-decompression" && data["state","source_only"]=="true") status="SKIPPED (source-only)"
-        if((s=="submitted-decompression" || s=="generated-decompression") && (data["state","compression_only"]=="true" || data["final","evaluation_scope"]=="compression_only")) status="SKIPPED (compression-only; not tested)"
-        if(s=="generated-decompression" && data["final","second_decompression"]=="skipped_identical") status="SKIPPED (byte-identical)"
-        if(status=="NOT_RECORDED" && data[s,"attempt"]=="recorded") status="NO COMPLETED VERDICT"
-        failed=data["final","failed_stage"]; gsub(/_/,"-",failed)
-        if(status !~ /^FAIL/ && (failed==s || (s=="build" && failed=="compressor-build") || (s=="calibration" && failed=="geekbench"))) status="FAIL (see final verdict)"
-        printf "%-30s %s\n",s,status
-        if(data[s,"completed_wall_seconds"]!="") print "  Measured wall time: " hms(data[s,"completed_wall_seconds"])
-      }
       if(data["state","current_stage"]!="") print "Orchestrator stage: " data["state","current_stage"]
       if(data["final","technical_verdict"]!="") print "Verdict: " data["final","technical_verdict"]
       if(data["final","failed_stage"]!="") print "Failed stage: " data["final","failed_stage"] " — " data["final","reason"]
@@ -375,12 +458,38 @@ local_snapshot() {
         found=0; for(path in artifacts) if(path ~ /\/generated\// && substr(path,length(path)-length(data["state","archive_name"])+1)==data["state","archive_name"]) found=1
         if(!found) print "  Rebuilt archive: not exported yet"
       }
-      print "\nNOT_RECORDED means no evidence in this snapshot; it is not a failure. Projections are advisory, not qualification verdicts."
+      # Keep the live rows together at the bottom of every watch refresh.
+      print "\nLive process check — " checked_at
+      print "Orchestrator: " orchestrator
+      printf "%-30s %-19s %s\n","Stage","Recorded result","Worker now"
+      for(i=1;i<=9;i++) {
+        s=stages[i]; status=(i<=6 ? data["stage",s] : data[s,"status"])
+        if(s=="submitted-decompression" && data["state","source_only"]=="true") status="SKIPPED (source-only)"
+        if((s=="submitted-decompression" || s=="generated-decompression") && (data["state","compression_only"]=="true" || data["final","evaluation_scope"]=="compression_only")) status="SKIPPED (compression-only; not tested)"
+        if(s=="generated-decompression" && data["final","second_decompression"]=="skipped_identical") status="SKIPPED (byte-identical)"
+        failed=data["final","failed_stage"]; gsub(/_/,"-",failed)
+        if(status !~ /^FAIL/ && (failed==s || (s=="build" && failed=="compressor-build") || (s=="calibration" && failed=="geekbench"))) status="FAIL (see final verdict)"
+        if(status=="" || status=="NOT_RECORDED") status="—"
+        if(i<=6) printf "%-30s %s\n",s,status
+        else printf "%-30s %-19s %s\n",s,status,(i==7 ? submitted : (i==8 ? compressor : generated))
+        if(data[s,"completed_wall_seconds"]!="") print "  Measured wall time: " hms(data[s,"completed_wall_seconds"])
+      }
     }'
 }
 snapshot() {
   if [[ -z "$instance" ]]; then local_snapshot; return; fi
-  local remote_command remote_path
+  local remote_command remote_path current_id
+  if [[ -n "$protected_id" ]]; then
+    # A deleted VM's name can be reused. The old launch's logout protection
+    # is not evidence about the replacement. Describe uses no guest session.
+    if ! current_id="$(gcloud compute instances describe "$instance" --zone="$zone" --project="$project" --format='value(id)')"; then
+      printf 'Live check %s: UNKNOWN — instance identity unavailable. No SSH session opened.\n' "$(date -u +%FT%TZ)" >&2
+      [[ -n "$interval" ]] && return 0; return 1
+    elif [[ "$protected_id" != "$current_id" ]]; then
+      printf 'Live check %s: UNKNOWN — this is not the verified instance. No SSH session opened.\n' "$(date -u +%FT%TZ)" >&2
+      return 1
+    fi
+  fi
   # Arguments belong to both branches; use shell-quoted values, never eval metadata.
   remote_path="$remote_results"
   [[ "$remote_path" != *$'\n'* && "$log" != *$'\n'* ]] || usage_error "invalid remote path"
@@ -393,9 +502,14 @@ snapshot() {
   [[ "$report_only" != true ]] || report_flag=--report-only
   printf -v remote_command 'if sudo -n true 2>/dev/null; then exec sudo -n bash -s -- %s --log %q %s; else exec bash -s -- %s --log %q %s; fi' \
     "$remote_path" "$log" "$report_flag" "$remote_path" "$log" "$report_flag"
-  gcloud compute ssh "$instance" --zone="$zone" --project="$project" --quiet \
-    --command="$remote_command" < "${BASH_SOURCE[0]}"
+  if ! gcloud compute ssh "$instance" --zone="$zone" --project="$project" --quiet \
+      --ssh-flag=-oConnectTimeout=15 --ssh-flag=-oServerAliveInterval=15 --ssh-flag=-oServerAliveCountMax=2 \
+      --command="$remote_command" < "${BASH_SOURCE[0]}"; then
+    printf 'Live check %s: UNKNOWN — cloud status query failed; previous samples are not current.\n' "$(date -u +%FT%TZ)" >&2
+    [[ -n "$interval" ]] || return 1
+  fi
 }
+if [[ -n "$interval" ]]; then trap 'exit 130' INT; trap 'exit 143' TERM; fi
 while :; do
   snapshot
   [[ -n "$interval" ]] || break

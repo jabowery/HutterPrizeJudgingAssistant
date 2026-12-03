@@ -28,7 +28,7 @@ Commands for this cloud launch (run them from any working directory):
   connect.sh          Open an SSH shell on the instance.
   attach.sh           Attach to the workflow's tmux session.
   status.sh           Show this run's stages, measurements and progress.
-  watch.sh [SECONDS]  Refresh status (default: every 60 seconds; Ctrl-C stops).
+  watch.sh [SECONDS]  Show a fresh process check and progress (default: every 60 seconds).
   report.sh           Print the compact measurements/checksum report.
   notify.sh [SECONDS] Watch for operator-attention notices (default: 60 seconds).
   logs.sh             Follow this run's workflow log (Ctrl-C stops following).
