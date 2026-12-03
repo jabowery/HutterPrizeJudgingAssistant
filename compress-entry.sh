@@ -7,6 +7,7 @@ source "$script_dir/lib/prize-limits.sh"
 source "$script_dir/lib/resource-units.sh"
 source "$script_dir/lib/cold-cache.sh"
 source "$script_dir/lib/runtime-handoff.sh"
+source "$script_dir/lib/runtime-evidence.sh"
 image=""
 entry_dir=""
 compressor_path=""
@@ -24,7 +25,6 @@ runtime_exec_policy=strict
 expected_size=1000000000
 expected_output_size=unavailable
 active_container=""
-active_log_follower=""
 active_work_dir=""
 cold_cache=false
 cold_cache_helper=""
@@ -78,12 +78,14 @@ read_report() {
   fi
 }
 cleanup() {
-  if [[ -n "$active_log_follower" ]]; then
-    kill -TERM "$active_log_follower" >/dev/null 2>&1 || true
-    wait "$active_log_follower" 2>/dev/null || true
-    active_log_follower=""
+  local rc=$?
+  trap '' HUP INT TERM
+  hp_evidence_cleanup "$rc" || :
+  if [[ -n "$active_container" ]] && ! hp_evidence_remove_container; then
+    echo "error: cannot confirm container removal; retaining work and reports: $result_dir" >&2
+    return 1
   fi
-  [[ -z "$active_container" ]] || docker rm --force "$active_container" >/dev/null 2>&1 || true
+  hp_evidence_close || return 1
   [[ -z "$container_id_file" ]] || rm -f -- "$container_id_file"
   if [[ -n "$active_work_dir" && -d "$active_work_dir" ]]; then
     docker run --rm --network none \
@@ -91,9 +93,15 @@ cleanup() {
       "$image" /usr/local/bin/clean-work >/dev/null 2>&1 || true
     rmdir -- "$active_work_dir" >/dev/null 2>&1 || true
   fi
+  if (( EUID == 0 )) && [[ "${SUDO_UID:-}" =~ ^[0-9]+$ && "${SUDO_GID:-}" =~ ^[0-9]+$ \
+      && -d "${result_dir:-}" ]]; then
+    chown -hR -- "$SUDO_UID:$SUDO_GID" "$result_dir"
+  fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'hp_worker_signal=INT; exit 130' INT
+trap 'hp_worker_signal=TERM; exit 143' TERM
+trap 'hp_worker_signal=HUP; exit 129' HUP
 
 declare -a positional=()
 while (( $# > 0 )); do
@@ -201,7 +209,8 @@ results_path="$(realpath -- "$results_path")"
 readonly stamp="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 readonly entry_name="$(basename -- "$entry_dir")"
 readonly result_dir="$results_path/$stamp/compression-$entry_name"
-mkdir -p -- "$result_dir"
+mkdir -p -- "$results_path/$stamp"
+mkdir -m 0700 -- "$result_dir"
 if [[ "$cold_cache" == true ]]; then
   if [[ -z "$cold_cache_helper" ]]; then
     cold_cache_helper="$result_dir/trusted-tools/mincore-residency"
@@ -216,6 +225,7 @@ if [[ "$cold_cache" == true ]]; then
 fi
 active_work_dir="$(mktemp -d -- "$work_root/hutter-compress-$stamp.XXXXXX")"
 chmod 0755 "$active_work_dir"
+hp_evidence_open "$result_dir"
 
 docker run --rm \
   --network none --read-only \
@@ -224,14 +234,15 @@ docker run --rm \
   --mount "type=bind,source=$compressor_path,target=/submission/executable,readonly" \
   --mount "type=bind,source=$entry_dir/$HP_COMPRESSOR_ARGUMENTS,target=/submission/arguments,readonly" \
   --mount "type=bind,source=$active_work_dir,target=/work" \
+  --mount "$hp_report_mount" --mount "$hp_transcript_mount" \
   --env "EXECUTABLE_NAME=$HP_COMPRESSOR" \
   --env "ARGUMENTS_NAME=$HP_COMPRESSOR_ARGUMENTS" \
   --env "INPUT_NAME=enwik9" \
   --env "OUTPUT_NAME=$HP_ARCHIVE" \
-  "$image" /usr/local/bin/init-compression
+  "$image" "${hp_evidence_init[@]}" /usr/local/bin/init-compression
 
 if [[ -n "$status_path_file" ]]; then
-  printf '%s\n' "$active_work_dir/report/runtime-status.env" \
+  printf '%s\n' "$result_dir/report/runtime-status.env" \
     > "$status_path_file"
   chmod 0400 -- "$status_path_file"
 fi
@@ -257,6 +268,7 @@ active_container="$(docker create \
   --tmpfs /run:rw,nosuid,nodev,noexec,size=16777216 \
   --mount type=bind,source=/dev/null,target=/opt/contestant-root/dev/null \
   --mount "type=bind,source=$active_work_dir,target=/work" \
+  --mount "$hp_report_mount" --mount "$hp_transcript_mount" \
   --mount "type=bind,source=$active_work_dir,target=/opt/contestant-root/work" \
   --mount "type=bind,source=$reference_path,target=/work/run/enwik9,readonly" \
   --mount "type=bind,source=$reference_path,target=/opt/contestant-root/work/run/enwik9,readonly" \
@@ -271,7 +283,8 @@ active_container="$(docker create \
   --env "DISK_LIMIT_BYTES=$disk_limit_bytes" \
   --env "DISK_POLL_SECONDS=$disk_poll_seconds" \
   --env "RUNTIME_EXEC_POLICY=$runtime_exec_policy" \
-  "$image" /usr/local/bin/run-compressor)"
+  "$image" "${hp_evidence_run[@]}" /usr/local/bin/run-compressor)"
+hp_evidence_created
 
 if [[ -n "$container_id_file" ]]; then
   printf '%s\n' "$active_container" > "$container_id_file"
@@ -287,20 +300,14 @@ if [[ "$cold_cache" == true ]]; then
     || die "cold-cache eviction or zero-residency verification failed"
 fi
 hp_runtime_handoff_wait_for_gate "$start_gate" "$ready_file"
-docker start "$active_container" >/dev/null
-docker logs --follow "$active_container" &
-active_log_follower=$!
-docker wait "$active_container" > "$result_dir/container-exit-code"
-wait "$active_log_follower" 2>/dev/null || true
-active_log_follower=""
-docker inspect "$active_container" > "$result_dir/container-inspect.json"
-docker logs "$active_container" > "$result_dir/container.log" 2>&1 || true
-docker cp "$active_container:/work/report/." "$result_dir" >/dev/null 2>&1 || true
+docker start "$active_container" >/dev/null 2>> "$result_dir/container.log" \
+  || die "runtime container start failed; see $result_dir/container.log"
+hp_evidence_wait || die "could not collect Docker completion evidence: $result_dir"
 
 container_exit="$(read_report "$result_dir/container-exit-code")"
 oom_killed="$(docker inspect "$active_container" --format '{{.State.OOMKilled}}')"
-resource_violation="$(read_report "$result_dir/resource_violation")"
-archive_status="$(read_report "$result_dir/output_status")"
+resource_violation="$(read_report "$result_dir/report/resource_violation")"
+archive_status="$(read_report "$result_dir/report/output_status")"
 if [[ "$oom_killed" == true ]]; then
   status=FAIL_MEMORY
 elif [[ "$resource_violation" == disk ]]; then
@@ -332,6 +339,7 @@ if [[ "$archive_status" == found \
   output_path="$(realpath -- "$output_path")"
   archive_retained=yes
 fi
+hp_evidence_close || die "worker report handoff failed"
 
 {
   echo "entry=$entry_name"

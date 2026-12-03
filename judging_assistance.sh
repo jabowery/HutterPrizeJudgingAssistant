@@ -161,70 +161,52 @@ cleanup_staged_entry() {
     active_stage_root=""
   fi
 }
-remove_qualification_container() {
-  local container_id=""
-  if [[ -r "$qualification_container_file" ]]; then
-    IFS= read -r container_id < "$qualification_container_file" || true
-    if [[ "$container_id" =~ ^[0-9a-f]{12,64}$ ]]; then
-      docker rm --force "$container_id" >/dev/null 2>&1 || true
-    fi
-    rm -f -- "$qualification_container_file"
+cancel_worker() {
+  local pid="$1" handoff="$2" attempt container_id
+  # Give the worker the first opportunity to stop the computation, inspect
+  # Docker's exit state and publish the reports. The fallback is for a dead
+  # or unresponsive worker; it cannot remove the host evidence mount.
+  if [[ -n "$pid" ]]; then
+    kill -TERM "$pid" 2>/dev/null || :
+    for ((attempt = 0; attempt < 100; attempt++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if (( attempt == 100 )); then kill -KILL "$pid" 2>/dev/null || :; fi
+    wait "$pid" 2>/dev/null || :
   fi
-}
-remove_compression_container() {
-  local container_id=""
-  if [[ -r "$compression_container_file" ]]; then
-    IFS= read -r container_id < "$compression_container_file" || true
+  if [[ -n "$handoff" && -r "$handoff" ]]; then
+    IFS= read -r container_id < "$handoff" || :
     if [[ "$container_id" =~ ^[0-9a-f]{12,64}$ ]]; then
-      docker rm --force "$container_id" >/dev/null 2>&1 || true
+      docker rm --force "$container_id" >/dev/null || return 1
     fi
-    rm -f -- "$compression_container_file"
+    rm -f -- "$handoff"
   fi
 }
 cleanup_qualification() {
-  local attempt
-  remove_qualification_container
-  if [[ -n "$qualification_pid" ]]; then
-    kill -TERM "$qualification_pid" >/dev/null 2>&1 || true
-    for ((attempt = 0; attempt < 50; attempt++)); do
-      remove_qualification_container
-      kill -0 "$qualification_pid" >/dev/null 2>&1 || break
-      sleep 0.1
-    done
-    if kill -0 "$qualification_pid" >/dev/null 2>&1; then
-      kill -KILL "$qualification_pid" >/dev/null 2>&1 || true
-    fi
-    wait "$qualification_pid" >/dev/null 2>&1 || true
-    qualification_pid=""
-  fi
-  if [[ -n "$qualification_container_file" ]]; then
-    rm -f -- "$qualification_container_file"
-  fi
+  cancel_worker "$qualification_pid" "$qualification_container_file"
+  qualification_pid=""
 }
 cleanup_compression() {
-  local attempt
-  remove_compression_container
-  if [[ -n "$compression_pid" ]]; then
-    kill -TERM "$compression_pid" >/dev/null 2>&1 || true
-    for ((attempt = 0; attempt < 50; attempt++)); do
-      remove_compression_container
-      kill -0 "$compression_pid" >/dev/null 2>&1 || break
-      sleep 0.1
-    done
-    if kill -0 "$compression_pid" >/dev/null 2>&1; then
-      kill -KILL "$compression_pid" >/dev/null 2>&1 || true
-    fi
-    wait "$compression_pid" >/dev/null 2>&1 || true
-    compression_pid=""
-  fi
-  if [[ -n "$compression_container_file" ]]; then
-    rm -f -- "$compression_container_file"
-  fi
+  cancel_worker "$compression_pid" "$compression_container_file"
+  compression_pid=""
+}
+
+run_serial_worker() {
+  local -n worker_pid=$1
+  shift
+  local rc=0
+  "$@" &
+  worker_pid=$!
+  wait "$worker_pid" || rc=$?
+  worker_pid=""
+  return "$rc"
 }
 cleanup_all() {
   local hp_js_result=$?
-  cleanup_compression
-  cleanup_qualification
+  trap '' HUP INT TERM
+  cleanup_compression || :
+  cleanup_qualification || :
   cleanup_staged_entry
   hp_judging_state_write "${hp_judging_current_stage:-setup}" exited "$hp_js_result"
   restore_invoking_user_ownership
@@ -246,6 +228,7 @@ restore_invoking_user_ownership() {
 }
 trap cleanup_all EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP
 
 stage_fail() {
   local stage="$1"
@@ -269,7 +252,8 @@ adaptive_status_snapshot() {
   [[ -r "$pointer_file" && ! -L "$pointer_file" ]] || return 1
   IFS= read -r status_file < "$pointer_file" || return 1
   case "$status_file" in
-    "$work_root"/*/report/runtime-status.env) ;;
+    "$run_results"/submitted-decompression/*/submitted/report/runtime-status.env|\
+    "$run_results"/compression/*/compression-"$entry_name"/report/runtime-status.env) ;;
     *) return 1 ;;
   esac
   [[ -f "$status_file" && ! -L "$status_file" ]] || return 1
@@ -688,14 +672,16 @@ if [[ "$source_only" == true || "$job_slots" == 1 ]]; then
   if [[ "$source_only" != true ]]; then
     hp_judging_state_write submitted_decompression
     echo "[$entry_name] validating submitted decompression in serial mode" >&2
-    if ! "${qualification_command[@]}"; then
+    if ! run_serial_worker qualification_pid "${qualification_command[@]}"; then
       stage_fail submitted_decompression "submitted artifacts did not reproduce enwik9"
     fi
     submitted_qualification=pass
   fi
   echo "[$entry_name] starting rebuilt-compressor compression (serial mode)" >&2
   hp_judging_state_write compression
-  if ! "${compression_command[@]}"; then
+  compression_container_file="$run_results/compression-container-id"
+  if ! run_serial_worker compression_pid "${compression_command[@]}" \
+      --container-id-file "$compression_container_file"; then
     stage_fail compression "rebuilt compressor failed"
   fi
   compression_complete=true
@@ -1025,6 +1011,7 @@ else
     echo "[$entry_name] generated artifacts require a fresh decompression" >&2
   fi
   generated_qualification=("$script_dir/qualify-archive.sh" --skip-build --skip-storage-preflight
+    --container-id-file "$qualification_container_file"
     --status-path-file "$run_results/live-status/generated-decompression.path"
     --results "$run_results/generated-decompression"
     --output "$decompressed_output" "${common_limits[@]}")
@@ -1051,7 +1038,7 @@ else
   fi
   generated_qualification+=("$generated_qualification_dir" "$reference_path")
   hp_judging_state_write generated_decompression
-  if ! "${generated_qualification[@]}"; then
+  if ! run_serial_worker qualification_pid "${generated_qualification[@]}"; then
     stage_fail generated_decompression "differing generated archive did not reproduce enwik9"
   fi
   second_decompression=pass

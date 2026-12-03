@@ -11,6 +11,7 @@ source "$script_dir/lib/entry-env.sh"
 source "$script_dir/lib/entry-location.sh"
 source "$script_dir/lib/host-dependencies.sh"
 source "$script_dir/lib/runtime-handoff.sh"
+source "$script_dir/lib/runtime-evidence.sh"
 
 image=""
 qualification_os=""
@@ -48,7 +49,6 @@ cold_cache_helper=""
 declare -a selected_entries=()
 
 active_container=""
-active_log_follower=""
 active_volume=""
 active_work_dir=""
 results_path_created=false
@@ -160,15 +160,17 @@ require_docker_daemon() {
 }
 
 cleanup_active() {
-  if [[ -n "$active_log_follower" ]]; then
-    kill -TERM "$active_log_follower" >/dev/null 2>&1 || true
-    wait "$active_log_follower" 2>/dev/null || true
-    active_log_follower=""
-  fi
+  local rc=$?
+  trap '' HUP INT TERM
+  hp_evidence_cleanup "$rc" || :
   if [[ -n "$active_container" ]]; then
-    docker rm --force "$active_container" >/dev/null 2>&1 || true
+    if ! hp_evidence_remove_container; then
+      echo "error: cannot confirm container removal; retaining work and reports: $entry_results" >&2
+      return 1
+    fi
     active_container=""
   fi
+  hp_evidence_close || { restore_invoking_user_ownership; return 1; }
   if [[ -n "$active_volume" && "$keep_work" != true ]]; then
     docker volume rm --force "$active_volume" >/dev/null 2>&1 || true
     active_volume=""
@@ -188,7 +190,9 @@ cleanup_active() {
 }
 
 trap cleanup_active EXIT
-trap 'exit 130' INT TERM
+trap 'hp_worker_signal=INT; exit 130' INT
+trap 'hp_worker_signal=TERM; exit 143' TERM
+trap 'hp_worker_signal=HUP; exit 129' HUP
 
 require_value() {
   (( $# >= 2 )) || usage_error "$1 requires a value"
@@ -639,7 +643,7 @@ for entry_dir in "${entry_dirs[@]}"; do
   fi
 
   entry_results="$run_results/$entry_name"
-  mkdir -p -- "$entry_results"
+  mkdir -m 0700 -- "$entry_results"
   archive_path="$entry_dir/$archive_name"
 
   if [[ ! -f "$archive_path" || -L "$archive_path" ]]; then
@@ -765,6 +769,7 @@ for entry_dir in "${entry_dirs[@]}"; do
     )
   fi
 
+  hp_evidence_open "$entry_results"
   docker run --rm \
     --network none \
     --read-only \
@@ -775,15 +780,16 @@ for entry_dir in "${entry_dirs[@]}"; do
     --security-opt no-new-privileges=true \
     "${invocation_mounts[@]}" \
     "${work_mount_rw[@]}" \
+    --mount "$hp_report_mount" --mount "$hp_transcript_mount" \
     --env "EXECUTABLE_NAME=$archive_name" \
     --env "ARGUMENTS_NAME=$arguments_runtime_name" \
     --env "PAYLOAD_NAME=$payload_name" \
-    "$image" /usr/local/bin/init-work
+    "$image" "${hp_evidence_init[@]}" /usr/local/bin/init-work
 
   if [[ -n "$status_path_file" ]]; then
     [[ -n "$active_work_dir" ]] \
       || die "--status-path-file requires bind-mounted --work-root storage"
-    printf '%s\n' "$active_work_dir/report/runtime-status.env" \
+    printf '%s\n' "$entry_results/report/runtime-status.env" \
       > "$status_path_file"
     chmod 0400 -- "$status_path_file"
   fi
@@ -826,6 +832,7 @@ for entry_dir in "${entry_dirs[@]}"; do
     --tmpfs /run:rw,nosuid,nodev,noexec,size=16777216 \
     --mount type=bind,source=/dev/null,target=/opt/contestant-root/dev/null \
     "${work_mount_rw[@]}" \
+    --mount "$hp_report_mount" --mount "$hp_transcript_mount" \
     "${work_mount_sandbox_rw[@]}" \
     --env "EXPECTED_SIZE=$expected_size" \
     --env "EXPECTED_OUTPUT=$expected_output" \
@@ -837,7 +844,8 @@ for entry_dir in "${entry_dirs[@]}"; do
     --env "DISK_LIMIT_BYTES=$disk_limit_bytes" \
     --env "DISK_POLL_SECONDS=$disk_poll_seconds" \
     --env "RUNTIME_EXEC_POLICY=$runtime_exec_policy" \
-    "$image" /usr/local/bin/run-archive)"
+    "$image" "${hp_evidence_run[@]}" /usr/local/bin/run-archive)"
+  hp_evidence_created
 
   if [[ -n "$container_id_file" ]]; then
     printf '%s\n' "$active_container" > "$container_id_file"
@@ -853,29 +861,16 @@ for entry_dir in "${entry_dirs[@]}"; do
       || die "cold-cache eviction or zero-residency verification failed"
   fi
   hp_runtime_handoff_wait_for_gate "$start_gate" "$ready_file"
-  docker start "$active_container" >/dev/null
-  docker logs --follow "$active_container" &
-  active_log_follower=$!
-  docker wait "$active_container" > "$entry_results/container-exit-code"
-  wait "$active_log_follower" 2>/dev/null || true
-  active_log_follower=""
-  if ! docker inspect "$active_container" \
-      > "$entry_results/container-inspect.json" 2>/dev/null; then
-    # A full-flow parent may remove this container to cancel parallel work
-    # after another required stage fails. EXIT cleanup removes its work area.
-    exit 130
-  fi
-  docker logs "$active_container" > "$entry_results/container.log" 2>&1 || true
-  docker cp "$active_container:/work/report/." "$entry_results" >/dev/null 2>&1 || true
+  docker start "$active_container" >/dev/null 2>> "$entry_results/container.log" \
+    || die "runtime container start failed; see $entry_results/container.log"
+  hp_evidence_wait || die "could not collect Docker completion evidence: $entry_results"
 
   container_exit_code="$(read_report "$entry_results/container-exit-code")"
   oom_killed="$(docker inspect "$active_container" --format '{{.State.OOMKilled}}')"
-  resource_violation="$(read_report "$entry_results/resource_violation")"
-  output_status="$(read_report "$entry_results/output_status")"
 
   verification_output=""
   verification_exit=1
-  if [[ -r "$entry_results/output_name" ]]; then
+  if [[ -r "$entry_results/report/output_name" ]]; then
     set +e
     verification_output="$(docker run --rm \
       --network none \
@@ -884,12 +879,16 @@ for entry_dir in "${entry_dirs[@]}"; do
       --cap-add DAC_READ_SEARCH \
       --security-opt no-new-privileges=true \
       "${work_mount_ro[@]}" \
+      --mount "$hp_report_mount,readonly" \
       --mount "type=bind,source=$reference_path,target=/reference/enwik9,readonly" \
       "$image" /usr/local/bin/verify-output 2>&1)"
     verification_exit=$?
     set -e
     printf '%s\n' "$verification_output" > "$entry_results/verification.env"
   fi
+  hp_evidence_close || die "worker report handoff failed"
+  resource_violation="$(read_report "$entry_results/resource_violation")"
+  output_status="$(read_report "$entry_results/output_status")"
 
   if [[ "$oom_killed" == true ]]; then
     status=FAIL_MEMORY

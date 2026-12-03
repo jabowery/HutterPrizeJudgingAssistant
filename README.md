@@ -687,8 +687,22 @@ The isolated process tree continues to completion so its behavior and resource
 use remain observable. If a late compressor eventually creates its declared
 archive, the system copies it to the requested output location and records it
 as a retained, **unqualified** artifact; it is not scored or passed to the
-decompression phase. The operator may press Ctrl-C to terminate it; the
-orchestrator then force-removes the active container and cleans its work area.
+decompression phase. Press Ctrl-C to stop the computation. Both workers print
+the phase evidence directory before starting. Its `container.log` contains
+the supervisor transcript, including the timeout notice **before it appears
+on the terminal**. The entrant's own output is in `report/stdout.log` and
+`report/stderr.log` during execution, alongside the execution events and
+measurements collected so far. These are private host files, not Docker logs.
+
+On completion or a handled interruption the worker places those report files
+beside `container.log`. On interruption, `interruption.env` records the
+worker exit status and signal; `container-exit-code` is written only when
+Docker supplies a code. It is not the entrant's exit code. An interrupted
+run may have no final GNU time measurement or verified output.
+If the worker is killed before cleanup, the transcript and the files already
+written under `report/` remain in Results. The container may still be running;
+`container-id` identifies it. In that case reading protected reports may
+require sudo. Keep enough space on the Results filesystem for the live logs.
 Memory and disk violations remain terminating conditions.
 
 The proposed standard score is:

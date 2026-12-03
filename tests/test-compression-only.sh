@@ -73,6 +73,12 @@ case "$worker" in
     cp "$last" "$output"
     ;;
   compress-entry.sh)
+    if [[ -n "${TEST_STOP_MARKER:-}" ]]; then
+      trap 'echo stopped > "$TEST_STOP_MARKER"; exit 143' TERM
+      echo ready > "$TEST_STOP_MARKER"
+      for ((i=0; i<120; i++)); do sleep 0.1; done
+      exit 99
+    fi
     mkdir -p "$(dirname "$output")" "$results/attempt/compression-entry"
     # Intentionally not a valid archive: any attempt to decompress must fail.
     printf 'generated diagnostic archive\n' > "$output"
@@ -174,4 +180,21 @@ if "$repo/judging_assistance.sh" --source-only --expected-size 10 \
   fail 'source-only no longer qualifies its archive'
 fi
 grep -q '^qualify-archive.sh' "$TEST_WORKER_LOG" || fail 'source-only qualifier skipped'
+
+# A signal delivered only to the orchestrator (not the whole terminal group)
+# must reach a serial worker without waiting for the timed phase to finish.
+export TEST_STOP_MARKER="$test_root/stop-marker"
+"$repo/judging_assistance.sh" --compression-only --expected-size 10 \
+  --disk-limit-bytes 1000 --work-root "$test_root/work" \
+  --results "$test_root/results-stop" "$TEST_ENTRY" "$test_root/enwik9" \
+  > "$test_root/stop.stdout" 2> "$test_root/stop.stderr" &
+parent=$!
+for ((i=0; i<100; i++)); do
+  [[ -s "$TEST_STOP_MARKER" ]] && break
+  sleep 0.05
+done
+[[ -s "$TEST_STOP_MARKER" ]] || fail 'serial worker did not start'
+kill -TERM "$parent"
+if wait "$parent"; then fail 'terminated orchestrator reported success'; fi
+grep -qx stopped "$TEST_STOP_MARKER" || fail 'serial worker did not handle cancellation'
 echo 'compression-only flow tests passed (stubbed workers; no containers or cache eviction)'
