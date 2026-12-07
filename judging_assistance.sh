@@ -29,6 +29,9 @@ expected_size=1000000000
 cold_cache=false
 source_only=false
 compression_only=false
+supplied_compressor=false
+loose_runtime=false
+expected_archive_digest=""
 cold_cache_helper=""
 active_stage_root=""
 qualification_pid=""
@@ -75,6 +78,7 @@ Options:
   --cold-cache               Enable cache control for a diagnostic run
   --source-only              Build, compress, and qualify only the generated archive
   --compression-only         Build and compress only; no decompression or qualification
+  --supplied-compressor      Compress only with the submitted binary; do not rebuild it
   --record-size N            Default: 110793128
   --expected-size N          Expected corpus bytes (default: 1000000000)
   -h, --help                 Show this help
@@ -129,7 +133,9 @@ check_work_capacity() {
 require_materialized_assets() {
   local asset first_line
   hp_example_assets_ensure "$script_dir" "$submission_entry_dir" "$source_only" || return
-  local -a assets=("$submission_entry_dir/$HP_SOURCE_PACKAGE")
+  local -a assets=()
+  if [[ "$loose_runtime" != true ]]; then assets+=("$submission_entry_dir/$HP_SOURCE_PACKAGE"); fi
+  if [[ "$supplied_compressor" == true ]]; then assets+=("$submission_entry_dir/$HP_COMPRESSOR"); fi
   if [[ "$source_only" != true ]]; then
     assets+=("$submission_entry_dir/$HP_ARCHIVE")
     if [[ "$HP_ENTRY_FORMAT" == separate-decompressor ]]; then
@@ -324,6 +330,7 @@ while (( $# > 0 )); do
     --cold-cache) cold_cache=true; shift ;;
     --source-only) source_only=true; shift ;;
     --compression-only) compression_only=true; shift ;;
+    --supplied-compressor) supplied_compressor=true; compression_only=true; shift ;;
     --record-size) (( $# >= 2 )) || usage_error "$1 requires a value"; record_size="$2"; shift 2 ;;
     --expected-size) (( $# >= 2 )) || usage_error "$1 requires a value"; expected_size="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -352,6 +359,7 @@ evaluation_scope=full_submission
 if [[ "$compression_only" == true ]]; then
   source_only=true
   evaluation_scope=compression_only
+  if [[ "$supplied_compressor" == true ]]; then evaluation_scope=supplied_compressor; fi
 elif [[ "$source_only" == true ]]; then
   evaluation_scope=source_only
 fi
@@ -405,6 +413,22 @@ fi
 
 hp_manifest_load "$submission_entry_dir/entry.env" || exit 2
 hp_manifest_require_linux || exit 2
+if [[ "$supplied_compressor" == true ]]; then
+  if [[ ! -e "$entry_dir/$HP_SOURCE_PACKAGE" && ! -L "$entry_dir/$HP_SOURCE_PACKAGE" ]]; then
+    hp_arguments_validate "$entry_dir/$HP_COMPRESSOR_ARGUMENTS" COMPRESSOR_ARGUMENTS || exit 2
+    loose_runtime=true
+  fi
+  sums="$entry_dir/SHA256SUMS"
+  if [[ -e "$sums" || -L "$sums" ]]; then
+    [[ -f "$sums" && ! -L "$sums" ]] || die "SHA256SUMS must be a regular file"
+    # Read just the declared basename as data. Never let the manifest select
+    # host paths for sha256sum --check. Reject missing/duplicate records.
+    expected_archive_digest="$(LC_ALL=C awk -v name="$HP_ARCHIVE" '
+      {sub(/\r$/, ""); file=$2; sub(/^\*/, "", file); sub(/^\.\//, "", file)}
+      file==name {n++; if (NF!=2 || length($1)!=64 || $1 !~ /^[[:xdigit:]]+$/) exit 1; print tolower($1)}
+      END {if (n!=1) exit 1}' "$sums")" || die "SHA256SUMS needs one SHA-256 record for $HP_ARCHIVE"
+  fi
+fi
 if [[ "$source_only" != true ]]; then
   [[ -f "$submission_entry_dir/$HP_ARCHIVE" \
       && ! -L "$submission_entry_dir/$HP_ARCHIVE" ]] \
@@ -482,28 +506,30 @@ if ! "$script_dir/host-security-preflight.sh" \
   stage_fail host_security "required Docker confinement is not active"
 fi
 
-active_stage_root="$(mktemp -d -- "$work_root/hutter-package-$stamp.XXXXXX")"
-prepared_entry="$active_stage_root/$entry_name"
-prepare_options=()
-hp_judging_state_write submission_package
-if [[ "$source_only" == true ]]; then
-  prepare_options+=(--source-only)
-fi
-if ! "$script_dir/prepare-entry.sh" \
-    --skip-build --image "$image" \
-    "${prepare_options[@]}" \
-    --results "$run_results/submission-package" \
-    --output "$prepared_entry" "$submission_entry_dir" >/dev/null; then
-  stage_fail submission_package "source package preparation failed"
-fi
-entry_dir="$prepared_entry"
+if [[ "$loose_runtime" != true ]]; then
+  active_stage_root="$(mktemp -d -- "$work_root/hutter-package-$stamp.XXXXXX")"
+  prepared_entry="$active_stage_root/$entry_name"
+  prepare_options=()
+  hp_judging_state_write submission_package
+  if [[ "$source_only" == true ]]; then
+    prepare_options+=(--source-only)
+  fi
+  if ! "$script_dir/prepare-entry.sh" \
+      --skip-build --image "$image" \
+      "${prepare_options[@]}" \
+      --results "$run_results/submission-package" \
+      --output "$prepared_entry" "$submission_entry_dir" >/dev/null; then
+    stage_fail submission_package "source package preparation failed"
+  fi
+  entry_dir="$prepared_entry"
 
-for required in install.sh build.sh "$HP_COMPRESSOR_ARGUMENTS" entry.env; do
-  [[ -f "$entry_dir/$required" && ! -L "$entry_dir/$required" ]] \
-    || stage_fail submission_package "prepared package is missing regular $required"
-done
+  for required in install.sh build.sh "$HP_COMPRESSOR_ARGUMENTS" entry.env; do
+    [[ -f "$entry_dir/$required" && ! -L "$entry_dir/$required" ]] \
+      || stage_fail submission_package "prepared package is missing regular $required"
+  done
 
-hp_manifest_load "$entry_dir/entry.env" || exit 2
+  hp_manifest_load "$entry_dir/entry.env" || exit 2
+fi
 decompressed_output="$HP_DECOMPRESSED_OUTPUT"
 command_line_bytes="$(stat --format='%s' "$entry_dir/$HP_COMPRESSOR_ARGUMENTS")"
 command_line_sha256="$(sha256sum "$entry_dir/$HP_COMPRESSOR_ARGUMENTS" | awk '{print $1}')"
@@ -520,17 +546,18 @@ time_limit_seconds="$(awk -v score="$geekbench_score" \
   'BEGIN { print int((70000 * 3600) / score) }')"
 
 hp_judging_state_write dependencies
-if ! dependency_images="$(hp_dependency_image_build \
+if [[ "$loose_runtime" == true ]]; then
+  dependency_runtime_image="$image"
+elif ! dependency_images="$(hp_dependency_image_build \
     "$script_dir" "$image" "$entry_dir" "$run_results/dependencies")"; then
   stage_fail dependencies "install.sh dependency image failed"
+else
+  IFS=$'\t' read -r dependency_build_image dependency_runtime_image <<< "$dependency_images"
 fi
-IFS=$'\t' read -r dependency_build_image dependency_runtime_image \
-  <<< "$dependency_images"
 check_work_capacity \
   || stage_fail work_storage "after dependency-image construction: $work_capacity_error"
 
 common_limits=(
-  --qualification-os "$qualification_os"
   --geekbench-score "$geekbench_score"
   --memory-limit-bytes "$memory_limit_bytes"
   --disk-limit-bytes "$disk_limit_bytes"
@@ -543,6 +570,12 @@ common_limits=(
 )
 if [[ "$cold_cache" == true ]]; then
   common_limits+=(--cold-cache --cold-cache-helper "$cold_cache_helper")
+fi
+
+if [[ "$supplied_compressor" == true ]]; then
+  source "$script_dir/lib/supplied-compression.sh"
+  run_supplied_compression
+  exit 0
 fi
 
 mkdir -p -- "$run_results/execution/submitted" "$run_results/execution/rebuilt"
@@ -580,7 +613,7 @@ else
     --status-path-file "$run_results/live-status/submitted-decompression.path"
     --container-id-file "$qualification_container_file"
     --results "$run_results/submitted-decompression"
-    --output "$decompressed_output" "${common_limits[@]}")
+    --output "$decompressed_output" --qualification-os "$qualification_os" "${common_limits[@]}")
   if [[ "$HP_ENTRY_FORMAT" == self-extracting ]]; then
     qualification_command+=(--executable "$HP_ARCHIVE")
   else
@@ -636,10 +669,6 @@ if [[ "$HP_ENTRY_FORMAT" == separate-decompressor ]]; then
 fi
 
 generated_archive="$run_results/generated/$HP_ARCHIVE"
-compression_cold_options=()
-if [[ "$cold_cache" == true ]]; then
-  compression_cold_options=(--cold-cache --cold-cache-helper "$cold_cache_helper")
-fi
 compression_projection_options=()
 if [[ "$source_only" != true ]]; then
   compression_projection_options=(
@@ -648,18 +677,10 @@ if [[ "$source_only" != true ]]; then
 fi
 compression_command=("$script_dir/compress-entry.sh" \
     --status-path-file "$run_results/live-status/compression.path" \
-    --image "$dependency_runtime_image" --work-root "$work_root" \
+    "${common_limits[@]}" \
     --results "$run_results/compression" \
     --output "$generated_archive" \
-    --geekbench-score "$geekbench_score" \
-    --memory-limit-bytes "$memory_limit_bytes" \
-    --disk-limit-bytes "$disk_limit_bytes" \
-    --disk-poll-seconds "$disk_poll_seconds" \
-    --cpus "$cpu_limit" \
-    --runtime-exec-policy "$runtime_exec_policy" \
-    --expected-size "$expected_size" \
     "${compression_projection_options[@]}" \
-    "${compression_cold_options[@]}" \
     "$entry_dir" "$compressor_exec_path" "$reference_path")
 
 compression_complete=false
@@ -1014,7 +1035,7 @@ else
     --container-id-file "$qualification_container_file"
     --status-path-file "$run_results/live-status/generated-decompression.path"
     --results "$run_results/generated-decompression"
-    --output "$decompressed_output" "${common_limits[@]}")
+    --output "$decompressed_output" --qualification-os "$qualification_os" "${common_limits[@]}")
   if [[ "$HP_ENTRY_FORMAT" == self-extracting ]]; then
     generated_execution_dir="$run_results/execution/generated-archive"
     mkdir -p -- "$generated_execution_dir"

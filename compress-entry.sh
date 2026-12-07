@@ -2,6 +2,11 @@
 set -Eeuo pipefail
 
 readonly script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# Operator shortcut. The orchestrator prepares the sandbox, then invokes the
+# three-argument worker below with a validated copy of the submitted binary.
+if (( $# == 1 )) && [[ "$1" != -* ]]; then
+  exec "$script_dir/judging_assistance.sh" --supplied-compressor "$1"
+fi
 source "$script_dir/lib/entry-env.sh"
 source "$script_dir/lib/prize-limits.sh"
 source "$script_dir/lib/resource-units.sh"
@@ -35,9 +40,13 @@ ready_file=""
 
 usage() {
   cat <<'EOF'
-Usage: ./compress-entry.sh [OPTIONS] ENTRY_DIR COMPRESSOR ENWIK9
+Usage: ./compress-entry.sh ENTRY_DIR
+       ./compress-entry.sh [OPTIONS] ENTRY_DIR COMPRESSOR ENWIK9
 
-Run the rebuilt COMPRESSOR offline and unprivileged under its entrant-declared
+With just ENTRY_DIR, run its supplied compressor on this checkout's enwik9,
+without rebuilding or decompressing. Check the output against SHA256SUMS if present.
+
+The three-argument worker runs COMPRESSOR offline and unprivileged under its declared
 basename, with the literal argument vector and artifact aliases declared by
 ENTRY_DIR/entry.env. No contestant launcher or orchestration compatibility alias is
 used.

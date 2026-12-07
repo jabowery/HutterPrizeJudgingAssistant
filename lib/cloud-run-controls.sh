@@ -30,7 +30,7 @@ Commands for this cloud launch (run them from any working directory):
   status.sh           Show this run's stages, measurements and progress.
   watch.sh [SECONDS]  Show a fresh process check and progress (default: every 60 seconds).
   report.sh           Print the compact measurements/checksum report.
-  notify.sh [SECONDS] Watch for operator-attention notices (default: 60 seconds).
+  notify.sh [SECONDS] Alert on wall-time limits or operator attention (default: 60 seconds).
   logs.sh             Follow this run's workflow log (Ctrl-C stops following).
   fetch-results.sh    Download this run only to downloads/results.tar.gz.
   delete-instance.sh  Delete the instance, with gcloud's confirmation prompt.

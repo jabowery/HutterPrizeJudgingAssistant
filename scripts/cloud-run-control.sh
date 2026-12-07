@@ -17,7 +17,7 @@ usage() {
     status) echo 'Show stages and progress; accepts judging-status.sh options.' ;;
     watch) echo 'Refresh status every SECONDS (default: 60); Ctrl-C stops watching.' ;;
     report) echo 'Print the compact numeric/checksum report without downloading archives.' ;;
-    notify) echo 'Watch for operator attention every SECONDS (default: 60).' ;;
+    notify) echo 'Alert on wall-time limits or operator attention every SECONDS (default: 60).' ;;
     logs) echo 'Follow the workflow log; Ctrl-C stops following, not the workflow.' ;;
     fetch-results) echo 'Download this run to downloads/results.tar.gz; never extract it.' ;;
     delete-instance) echo 'Delete the instance after gcloud confirmation. Retrieve results first.' ;;

@@ -154,7 +154,7 @@ scrollback is lost. From that directory, use:
 ./status.sh         # Current stages and measurements; no archive download
 ./watch.sh          # Refresh status every 60 seconds; optional interval argument
 ./report.sh         # Compact numeric/checksum report
-./notify.sh         # Watch for operator-attention notices
+./notify.sh         # Alert on wall-time limits or requests for operator attention
 ./logs.sh           # Follow this workflow's log
 ./fetch-results.sh  # Save this run to downloads/results.tar.gz; do not extract
 ./delete-instance.sh # Delete after confirmation, once results are retrieved
@@ -268,12 +268,29 @@ failure by itself. `--serial` disables this adaptive scheduling. Because two
 requires at least 32 GiB of host RAM and automatically falls back to serial on
 a smaller machine.
 
-Each cloud launch's saved `notify.sh` command starts a desktop watchdog that
-polls only the trusted log marker, rings the terminal bell, and uses
-`notify-send` when available; it does not make or execute the human official's
-decision.
+Run `./notify.sh` on the desktop to check the launch's existing workflow log
+immediately and then every 60 seconds. A worker's `FAIL_TIME:` notice takes
+priority over a projection advisory. A status sample with zero wall time
+remaining also raises an alert, but is not itself a verdict. The watchdog
+rings the terminal bell, uses `notify-send` when available, and exits 3 on
+the first event. A failed SSH or log read raises a monitoring warning and
+is retried; silence is not an all-clear. Notifications do not stop the worker
+or release the instance. To use an updated notifier with an older launch,
+run `scripts/watch-cloud-judging.sh --launch-record /path/to/launch.env`
+from the updated checkout; the saved helpers are not overwritten.
 
-For a compression-only diagnostic, pass `--compression-only` to either
+To run the **supplied compressor** on this checkout's `enwik9`:
+
+```bash
+./compress-entry.sh ../Entries/Wolk
+```
+
+This uses the binary named by `COMPRESSOR` in `entry.env`. It does not run
+`build.sh` or decompress anything. It prints the generated archive's path
+under `Results/` and SHA-256, and reports `MATCH` or `MISMATCH` when the entry
+includes `SHA256SUMS`. The submitted archive is never overwritten.
+
+To **rebuild** the compressor for a compression-only diagnostic, pass `--compression-only` to either
 `judging_assistance.sh` or `launch-cloud-judging.sh`. The system builds the
 compressor and runs compression alone, retaining the generated archive and
 measurements. It does not run either submitted or generated-archive

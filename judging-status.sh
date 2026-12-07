@@ -221,6 +221,7 @@ local_snapshot() {
   {
     emit_env state "$state"
     emit_env final "$selected/final.env"
+    emit_env checksum "$selected/checksum.env"
     emit_env attention "$selected/operator-attention.env"
     package_file="$(latest_file "$selected/submission-package" package.env)"
     emit_env package "$package_file"
@@ -363,7 +364,7 @@ local_snapshot() {
       print "\nJudging measurements and checksums"
       if(data["final","entry"] ~ /^[A-Za-z0-9._-]+$/) print "Entry: " data["final","entry"]
       verdict=data["final","technical_verdict"]
-      if(verdict=="PASS" || verdict=="SOURCE_ONLY_PASS" || verdict=="COMPRESSION_ONLY_PASS" || verdict=="FAIL") print "Technical verdict: " verdict
+      if(verdict=="PASS" || verdict=="SOURCE_ONLY_PASS" || verdict=="COMPRESSION_ONLY_PASS" || verdict=="SUPPLIED_COMPRESSION_PASS" || verdict=="FAIL") print "Technical verdict: " verdict
       else print "Technical verdict: not recorded"
       if(data["final","evaluation_scope"]=="compression_only" || data["state","compression_only"]=="true") print "Scope: compression only; decompression not tested; not a full qualification."
       score=field("submitted-decompression","geekbench5_score")
@@ -375,7 +376,7 @@ local_snapshot() {
       print "\nSize accounting:"
       print "  Submitted archive: " bytes(data["final","submitted_archive_bytes"]!=""?data["final","submitted_archive_bytes"]:data["package","archive_bytes"])
       print "  Generated archive: " bytes(data["final","generated_archive_bytes"])
-      print "  Rebuilt compressor: " bytes(data["final","compressor_bytes"]!=""?data["final","compressor_bytes"]:data["build","compressor_bytes"])
+      print (supplied ? "  Supplied compressor: " : "  Rebuilt compressor: ") bytes(data["final","compressor_bytes"]!=""?data["final","compressor_bytes"]:data["build","compressor_bytes"])
       print "  Compressor command-line options: " bytes(data["final","command_line_bytes"])
       if(numeric(data["final","decompressor_bytes"]) && data["final","decompressor_bytes"]>0) {
         print "  Separate decompressor: " bytes(data["final","decompressor_bytes"]) "; charged copies: " data["final","decompressor_multiplier"]
@@ -387,7 +388,12 @@ local_snapshot() {
       print "  Improvement: " (data["final","improvement_percent"] ~ /^-?[0-9]+([.][0-9]+)?$/?data["final","improvement_percent"] "%":"not recorded")
       if(data["final","record_status"]=="MEETS_ONE_PERCENT" || data["final","record_status"]=="DOES_NOT_MEET_ONE_PERCENT") print "  Record threshold: " data["final","record_status"]
       measurements("submitted-decompression","Submitted decompression")
-      measurements("compression","Rebuilt compression")
+      measurements("compression",supplied ? "Supplied compression" : "Rebuilt compression")
+      if(supplied && data["checksum","sha256sums_check"] ~ /^(MATCH|MISMATCH|not_provided)$/) {
+        print "SHA256SUMS: " data["checksum","sha256sums_check"]
+        digest("Generated SHA-256", data["checksum","generated_archive_sha256"], 64)
+        digest("Expected SHA-256", data["checksum","expected_archive_sha256"], 64)
+      }
       measurements("generated-decompression","Generated-archive decompression")
       if(data["final","second_decompression"]=="skipped_identical") print "\nGenerated-archive decompression: skipped; archive and applicable decompressor were byte-identical to the qualified artifacts."
       if(data["final","second_decompression"]=="skipped_compression_only") print "\nGenerated-archive decompression: skipped by --compression-only (not tested)."
@@ -418,6 +424,7 @@ local_snapshot() {
     section=="log" {logs[++nlog]=$0; next}
     index($0,"=") {p=index($0,"="); data[section,substr($0,1,p-1)]=substr($0,p+1)}
     END {
+      supplied=(data["state","supplied_compressor"]=="true" || data["final","evaluation_scope"]=="supplied_compressor")
       if(report_only=="true") {critical_report(); exit}
       stages[1]="storage-preflight"; stages[2]="host-security"; stages[3]="submission-package";
       stages[4]="calibration"; stages[5]="dependencies"; stages[6]="build";
@@ -453,10 +460,10 @@ local_snapshot() {
         }
       }
       print "\nArtifacts (exported files, not live output):"
-      for(path in artifacts) print "  " (path ~ /\/execution\/submitted\//?"SUBMITTED":"REBUILT") " " path " — " artifacts[path] " bytes"
+      for(path in artifacts) print "  " (path ~ /\/execution\/submitted\//?"SUBMITTED":(supplied?"GENERATED":"REBUILT")) " " path " — " artifacts[path] " bytes"
       if(data["state","archive_name"]!="") {
         found=0; for(path in artifacts) if(path ~ /\/generated\// && substr(path,length(path)-length(data["state","archive_name"])+1)==data["state","archive_name"]) found=1
-        if(!found) print "  Rebuilt archive: not exported yet"
+        if(!found) print (supplied?"  Generated archive":"  Rebuilt archive") ": not exported yet"
       }
       # Keep the live rows together at the bottom of every watch refresh.
       print "\nLive process check — " checked_at
@@ -464,6 +471,7 @@ local_snapshot() {
       printf "%-30s %-19s %s\n","Stage","Recorded result","Worker now"
       for(i=1;i<=9;i++) {
         s=stages[i]; status=(i<=6 ? data["stage",s] : data[s,"status"])
+        if(s=="build" && supplied) status="SKIPPED (supplied compressor)"
         if(s=="submitted-decompression" && data["state","source_only"]=="true") status="SKIPPED (source-only)"
         if((s=="submitted-decompression" || s=="generated-decompression") && (data["state","compression_only"]=="true" || data["final","evaluation_scope"]=="compression_only")) status="SKIPPED (compression-only; not tested)"
         if(s=="generated-decompression" && data["final","second_decompression"]=="skipped_identical") status="SKIPPED (byte-identical)"

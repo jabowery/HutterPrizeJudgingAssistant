@@ -112,6 +112,43 @@ printf 'source placeholder (never executed)\n' > "$test_root/entry/source.tar.gz
 printf 'reference\n' > "$test_root/enwik9"
 export TEST_ENTRY="$test_root/entry" PATH="$test_root/bin:$PATH"
 
+# Real one-argument front end, with the explicit three-argument compression
+# worker still stubbed. Exercise without a prior Results tree or a paid run.
+(
+  cp -R "$TEST_ENTRY" "$test_root/supplied"
+  export TEST_ENTRY="$test_root/supplied" TEST_WORKER_LOG="$test_root/supplied.workers"
+  cp "$project_dir/compress-entry.sh" "$repo/compress-supplied-test.sh"
+  truncate -s 1000000000 "$repo/enwik9"
+  printf '#!/bin/sh\necho Avail\necho 200000000000\n' > "$test_root/bin/df"
+  chmod +x "$test_root/bin/df"
+  printf 'supplied binary bytes\n' > "$TEST_ENTRY/comp9"
+  printf 'submitted archive; never overwrite\n' > "$TEST_ENTRY/archive9"
+  expected="$(printf 'generated diagnostic archive\n' | sha256sum | cut -d' ' -f1)"
+  printf '%s *./archive9\n%064d  ../other-file\n' "$expected" 0 > "$TEST_ENTRY/SHA256SUMS"
+  cd "$repo"
+  ./compress-supplied-test.sh ../supplied > "$test_root/supplied.out" 2>&1 || { cat "$test_root/supplied.out"; fail 'one-argument compression failed'; }
+  grep -qx 'SHA256SUMS: MATCH' "$test_root/supplied.out"
+  grep -q '^prepare-entry.sh ' "$TEST_WORKER_LOG" || fail 'packaged args not prepared'
+  grep -q "^compress-entry.sh .*--runtime-exec-policy process-tree .*execution/submitted/comp9 $repo/enwik9$" "$TEST_WORKER_LOG" || fail 'wrong runtime, binary or input'
+  ! grep -Eq '^(build-compressor|qualify-archive).sh ' "$TEST_WORKER_LOG" || fail 'unexpected rebuild/decompression'
+  cmp "$TEST_ENTRY/comp9" Results/full-*/execution/submitted/comp9
+  grep -qx 'submitted archive; never overwrite' "$TEST_ENTRY/archive9"
+
+  # Also usable without any source package when declared args are provided.
+  mv "$TEST_ENTRY/source.tar.gz" "$test_root/set-aside.tar.gz"
+  : > "$TEST_ENTRY/comp9.args"; : > "$TEST_WORKER_LOG"
+  printf '%064d  archive9\n' 0 > "$TEST_ENTRY/SHA256SUMS"
+  if ./compress-supplied-test.sh ../supplied > "$test_root/mismatch.out" 2>&1; then fail 'digest mismatch reported success'; fi
+  grep -q '^SHA256SUMS: MISMATCH' "$test_root/mismatch.out"
+  ! grep -Eq '^(prepare-entry|build-compressor|qualify-archive).sh ' "$TEST_WORKER_LOG" || fail 'source-free diagnostic used source'
+  grep -qx 'submitted archive; never overwrite' "$TEST_ENTRY/archive9"
+  : > "$TEST_WORKER_LOG"
+  printf '%064d  archive9\n' 1 >> "$TEST_ENTRY/SHA256SUMS"
+  if ./compress-supplied-test.sh ../supplied > "$test_root/duplicate.out" 2>&1; then fail 'ambiguous digest accepted'; fi
+  [[ ! -s "$TEST_WORKER_LOG" ]] || fail 'ambiguous manifest started workers'
+  rm -- "$test_root/bin/df"
+)
+
 run_diagnostic() {
   "$repo/judging_assistance.sh" --compression-only --cold-cache \
     --expected-size 10 --disk-limit-bytes 1000 --work-root "$test_root/work" \
