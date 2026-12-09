@@ -557,27 +557,6 @@ if [[ "$preflight_only" != true ]]; then
       || die "Docker image does not match --qualification-os"
   fi
 
-  if [[ "$automatic_geekbench" == true ]]; then
-    geekbench_calibration_results="$run_results/geekbench-calibration"
-    geekbench_storage_options=()
-    if [[ "$skip_storage_preflight" == true ]]; then
-      geekbench_storage_options=(--skip-storage-preflight)
-    fi
-    echo "Running automatic Geekbench 5 calibration for archive qualification..." >&2
-    if ! geekbench_score="$("$script_dir/benchmark.sh" \
-        --image "$image" \
-        --qualification-os "$qualification_os" \
-        --results "$geekbench_calibration_results" \
-        "${geekbench_storage_options[@]}" \
-        --skip-build)"; then
-      die "automatic Geekbench calibration failed"
-    fi
-    [[ "$geekbench_score" =~ ^[1-9][0-9]*$ ]] \
-      || die "automatic Geekbench calibration returned an invalid score"
-    time_limit_seconds="$(awk -v score="$geekbench_score" \
-      'BEGIN { print int((70000 * 3600) / score) }')"
-  fi
-
   [[ -d "$work_root" && ! -L "$work_root" ]] \
     || die "work root is not a regular directory: $work_root"
   [[ -w "$work_root" ]] || die "work root is not writable: $work_root"
@@ -589,6 +568,22 @@ if [[ "$preflight_only" != true ]]; then
     "$script_dir/storage-preflight.sh" --image "$image" \
       --work-root "$work_root" --results "$run_results" \
       || die "trusted host/container storage comparison failed"
+  fi
+
+  if [[ "$automatic_geekbench" == true ]]; then
+    geekbench_calibration_results="$run_results/geekbench-calibration"
+    echo "Running automatic Geekbench 5 calibration for archive qualification..." >&2
+    if ! geekbench_score="$("$script_dir/benchmark.sh" \
+        --image "$image" \
+        --qualification-os "$qualification_os" \
+        --results "$geekbench_calibration_results" \
+        --skip-storage-preflight --skip-build)"; then
+      die "automatic Geekbench calibration failed"
+    fi
+    [[ "$geekbench_score" =~ ^[1-9][0-9]*$ ]] \
+      || die "automatic Geekbench calibration returned an invalid score"
+    time_limit_seconds="$(awk -v score="$geekbench_score" \
+      'BEGIN { print int((70000 * 3600) / score) }')"
   fi
 
   if [[ "$cold_cache" == true ]]; then

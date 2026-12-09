@@ -146,13 +146,47 @@ EOF
 chmod 0555 "$test_dir/bin/docker"
 mkdir -p "$test_dir/automatic-work"
 
+# Exercise the default (preflight enabled) path without touching host caches.
+# Real storage-preflight prints its summary to stdout; that output is not T.
+repo="$test_dir/standalone"
+mkdir -p "$repo"
+cp "$project_dir/benchmark.sh" "$project_dir/qualify-archive.sh" "$repo/"
+cp -R "$project_dir/lib" "$repo/"
+printf 'fixture\n' > "$repo/Geekbench-5.5.1-Linux.tar.gz"
+cat > "$repo/lib/assets.sh" <<'EOF'
+hp_tool_assets_ensure() { echo 'fixture asset setup'; }
+hp_example_assets_ensure() { :; }
+EOF
+cat > "$repo/lib/host-dependencies.sh" <<'EOF'
+hp_host_dependencies_ensure() { echo 'fixture dependency setup'; }
+EOF
+cat > "$repo/storage-preflight.sh" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+while (( $# )); do
+  case "$1" in --work-root) root=$2;; --results) results=$2;; --image) :;; *) exit 99;; esac
+  shift 2
+done
+printf '%s\n' "$root" >> "$STORAGE_CALLS"
+mkdir -p "$results/storage-preflight"
+printf 'profile_version=1\nwork_root=%s\n' "$root" | tee "$results/storage-preflight/summary.env"
+EOF
+chmod +x "$repo/storage-preflight.sh"
+export STORAGE_CALLS="$test_dir/storage-calls"
+PATH="$test_dir/bin:$PATH" "$repo/benchmark.sh" --skip-build \
+  --work-root "$test_dir/automatic-work" --results "$test_dir/standalone-results" \
+  > "$test_dir/score.stdout" 2> "$test_dir/score.stderr"
+cmp "$test_dir/score.stdout" <(printf '2000\n')
+grep -qx 'profile_version=1' "$test_dir/score.stderr"
+cmp "$STORAGE_CALLS" <(printf '%s\n' "$test_dir/automatic-work")
+: > "$STORAGE_CALLS"
+
 set +e
 PATH="$test_dir/bin:$PATH" \
-  "$project_dir/qualify-archive.sh" \
+  "$repo/qualify-archive.sh" \
     --executable archive9 \
     --output data9 \
     --expected-size "$(stat --format='%s' "$test_dir/enwik9")" \
-    --skip-storage-preflight \
     --disk-limit-bytes 1 \
     --work-root "$test_dir/automatic-work" \
     --results "$test_dir/automatic-results" \
@@ -168,6 +202,7 @@ if (( automatic_exit != 91 )); then
 fi
 grep -q 'Running automatic Geekbench 5 calibration' \
   "$test_dir/automatic.stderr"
+cmp "$STORAGE_CALLS" <(printf '%s\n' "$test_dir/automatic-work")
 automatic_preflight="$(find "$test_dir/automatic-results" \
   -type f -name preflight.env -print -quit)"
 [[ -n "$automatic_preflight" ]]

@@ -100,13 +100,13 @@ qualification_os_image="$(hp_qualification_os_image "$qualification_os")" \
   || usage_error "invalid qualification OS"
 image="${image:-$(hp_qualification_os_image_tag "$qualification_os")}" \
   || die "could not derive qualification image tag"
-hp_host_dependencies_ensure "$script_dir" || exit 2
+hp_host_dependencies_ensure "$script_dir" >&2 || exit 2
 require_docker_daemon
 if [[ "$skip_build" == true ]]; then
   docker image inspect "$image" >/dev/null || die "Docker image does not exist: $image"
   hp_qualification_os_verify_image "$image" "$qualification_os" \
     || die "Docker image does not match --qualification-os"
-  hp_tool_assets_ensure "$script_dir" || die "could not obtain the pinned calibration assets"
+  hp_tool_assets_ensure "$script_dir" >&2 || die "could not obtain the pinned calibration assets"
 else
   hp_qualification_os_build "$qualification_os" "$image" "$script_dir" >&2
 fi
@@ -127,7 +127,7 @@ if [[ "$skip_storage_preflight" != true ]]; then
     || die "invalid storage-preflight work root: $work_root"
   echo "Measuring trusted storage preflight..." >&2
   "$script_dir/storage-preflight.sh" --image "$image" \
-    --work-root "$work_root" --results "$run_results" \
+    --work-root "$work_root" --results "$run_results" >&2 \
     || die "trusted host/container storage comparison failed"
 fi
 
