@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stub only the service queries made by host preflight. Never contact systemd.
+case "$*" in
+  *'show --property=LoadState --value snap.docker.dockerd.service') echo "${TEST_SNAP_UNIT:-not-found}" ;;
+  *'show --property=LoadState --value docker.service') echo "${TEST_DOCKER_UNIT:-loaded}"; exit "${TEST_SYSTEMCTL_RC:-0}" ;;
+  *'is-active --quiet snap.docker.dockerd.service') [[ ${TEST_SNAP_ACTIVE:-no} == yes ]] ;;
+  *'is-active --quiet docker.service') [[ ${TEST_DOCKER_ACTIVE:-yes} == yes ]] ;;
+  *) echo "unexpected systemctl operation: $*" >&2; exit 95 ;;
+esac

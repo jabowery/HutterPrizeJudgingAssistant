@@ -146,6 +146,7 @@ require_docker_daemon() {
   if [[ "$diagnostic" == *"permission denied"* \
       || "$diagnostic" == *"Permission denied"* ]]; then
     if (( EUID != 0 )); then
+      [[ "${HP_DOCKER_SERVICE_SCOPE:---system}" == --system ]] || die "cannot access selected rootless Docker daemon"
       command -v sudo >/dev/null \
         || die "Docker access requires root, but sudo is not installed or is not in PATH"
       echo "Docker daemon access requires elevation; invoking sudo..." >&2
@@ -534,8 +535,13 @@ fi
   || usage_error "--output is required without one unambiguous entry.env and must be a plain file name"
 
 if [[ "$preflight_only" != true ]]; then
-  hp_host_dependencies_ensure "$script_dir" || exit 2
+  needs_cache=false
+  [[ "$cold_cache" == true || "$skip_storage_preflight" != true ]] && needs_cache=true
+  hp_host_dependencies_ensure "$script_dir" "$needs_cache" "$script_dir/qualify-archive.sh" "${original_argv[@]}" || exit 2
   require_docker_daemon
+  if [[ "$needs_cache" == true ]]; then
+    hp_cold_cache_authorize "$script_dir" || exit 2
+  fi
 fi
 
 [[ -e "$results_path" ]] || results_path_created=true
@@ -805,8 +811,6 @@ for entry_dir in "${entry_dirs[@]}"; do
       || die "exact staged cold-cache target is unavailable: $cold_cache_target"
     cold_cache_target_bytes="$(stat --format='%s' -- "$cold_cache_target")"
     cold_cache_target_sha256="$(sha256sum -- "$cold_cache_target" | awk '{print $1}')"
-    hp_cold_cache_refresh_privilege \
-      || die "could not authorize the imminent host cache eviction"
   fi
 
   active_container="$(docker create \

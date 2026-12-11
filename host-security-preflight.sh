@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/docker-service.sh"
 
 image=""
 report_path=""
@@ -64,19 +65,14 @@ done
 command -v docker >/dev/null || die "Docker is not installed or is not in PATH"
 
 orchestrator_kernel="$(uname -r)"
-if [[ -n "${DOCKER_HOST:-}" ]]; then
-  daemon_endpoint="$DOCKER_HOST"
-else
-  docker_context="$(docker context show)" \
-    || die "could not determine the active Docker context"
-  daemon_endpoint="$(docker context inspect "$docker_context" \
-    --format '{{.Endpoints.docker.Host}}')" \
-    || die "could not determine the Docker daemon endpoint"
-fi
+daemon_endpoint="$(hp_docker_service_endpoint)" || exit 2
 case "$daemon_endpoint" in
   unix:///*) ;;
   *) die "Docker endpoint '$daemon_endpoint' is not a local Unix socket" ;;
 esac
+service_scope="$(hp_docker_service_scope "$daemon_endpoint")" || exit 2
+service_state="$(hp_docker_service_probe "$service_scope")" || exit 2
+[[ "$service_state" == active ]] || die "docker.service ($service_scope) is $service_state"
 
 daemon_os="$(docker info --format '{{.OSType}}')" \
   || die "could not determine Docker daemon OS"
@@ -197,6 +193,9 @@ fi
   echo "preflight_status=PASS"
   echo "orchestrator_kernel=$orchestrator_kernel"
   echo "docker_daemon_endpoint=$daemon_endpoint"
+  echo "docker_service_unit=docker.service"
+  echo "docker_service_scope=${service_scope#--}"
+  echo "docker_service_state=$service_state"
   echo "docker_daemon_os=$daemon_os"
   echo "docker_daemon_kernel=$daemon_kernel"
   echo "docker_server_version=$daemon_version"

@@ -6,6 +6,7 @@ set -Eeuo pipefail
 # the residency verifier.
 
 prepare_lock=false
+session=false
 target=""
 
 usage() {
@@ -13,6 +14,7 @@ usage() {
 Usage:
   sudo ./cold-cache-host-helper.sh --prepare-lock
   sudo ./cold-cache-host-helper.sh --target FILE
+  sudo ./cold-cache-host-helper.sh --session
 
 Prepare the judging system's host cache-eviction lock, or evict clean cache
 pages and report evidence for one exact regular file. This narrowly privileged
@@ -34,6 +36,11 @@ usage_error() {
 
 while (( $# > 0 )); do
   case "$1" in
+    --session)
+      session=true
+      prepare_lock=true
+      shift
+      ;;
     --prepare-lock)
       prepare_lock=true
       shift
@@ -55,6 +62,11 @@ if [[ "$prepare_lock" != true && -z "$target" ]]; then
   usage_error "--prepare-lock or --target FILE is required"
 fi
 (( EUID == 0 )) || die "must run as root"
+drop_cache() {
+  /usr/bin/sync && printf '3\n' > /proc/sys/vm/drop_caches
+}
+[[ -w /proc/sys/vm/drop_caches ]] \
+  || die "/proc/sys/vm/drop_caches is not writable in this Linux environment"
 if [[ "$prepare_lock" == true ]]; then
   [[ -z "$target" ]] || usage_error "--prepare-lock does not accept --target"
   lock_path=/run/lock/hutter-prize-cold-cache.lock
@@ -66,12 +78,20 @@ if [[ "$prepare_lock" == true ]]; then
       && "$(stat --format='%u:%g' -- "$lock_path")" == 0:0 ]] \
     || die "cold-cache lock is not a root-owned regular file"
   chmod 0666 -- "$lock_path"
+  if [[ "$session" == true ]]; then
+    # Only the fixed eviction operation; no paths, commands or credentials
+    # cross this pipe. EOF ends the authorization with the calling workflow.
+    printf 'ready\n'
+    while IFS= read -r request; do
+      [[ "$request" == evict ]] || die 'invalid session request'
+      drop_cache || die 'cache eviction failed'
+      printf 'done\n'
+    done
+  fi
   exit 0
 fi
 [[ -n "$target" && -f "$target" && ! -L "$target" ]] \
   || die "target is not a regular nonsymlink file: $target"
-[[ -w /proc/sys/vm/drop_caches ]] \
-  || die "/proc/sys/vm/drop_caches is not writable in this Linux environment"
 
 target="$(realpath -- "$target")"
 target_identity_before="$(stat --format='%d:%i:%s' -- "$target")"
@@ -80,8 +100,7 @@ echo "eviction_started_utc=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 echo "target_path=$target"
 echo "target_device_inode_size=$target_identity_before"
 echo "drop_caches_value=3"
-/usr/bin/sync
-printf '3\n' > /proc/sys/vm/drop_caches
+drop_cache
 
 target_identity_after="$(stat --format='%d:%i:%s' -- "$target")"
 [[ "$target_identity_after" == "$target_identity_before" ]] \

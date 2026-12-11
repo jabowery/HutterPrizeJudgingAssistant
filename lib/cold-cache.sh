@@ -1,5 +1,60 @@
 #!/usr/bin/env bash
 
+# Open one narrow, run-scoped sudo session while the operator is present.
+# Only ordinary pipe descriptors are inherited by trusted host workers, not by
+# Docker containers. No sudo ticket, keepalive or sudoers change is needed.
+hp_cold_cache_authorize() {
+  local dir="$1"
+  if (( EUID == 0 )); then
+    "$dir/cold-cache-host-helper.sh" --prepare-lock
+    return
+  fi
+  if [[ -v HP_CACHE_WRITE_FD || -v HP_CACHE_READ_FD ]]; then
+    [[ ${HP_CACHE_WRITE_FD:-} =~ ^[0-9]+$ && ${HP_CACHE_READ_FD:-} =~ ^[0-9]+$ &&
+        -p /proc/self/fd/$HP_CACHE_WRITE_FD && -p /proc/self/fd/$HP_CACHE_READ_FD ]] || {
+      echo 'error: inherited cache-control session is unavailable; refusing a late sudo prompt' >&2
+      return 2
+    }
+    return 0
+  fi
+  echo 'Authorizing host cache control for this run before downloads...' >&2
+  hp_cold_cache_open_session "$dir/cold-cache-host-helper.sh" --session
+}
+
+hp_cold_cache_open_session() {
+  local reply
+  coproc HP_CACHE_HELPER { exec sudo -- "$@"; }
+  # Bash carries close-on-exec across a shell >& / <& duplication of a
+  # coproc fd. Reopen the pipes to give child workers inheritable descriptors.
+  exec {HP_CACHE_WRITE_FD}>"/proc/self/fd/${HP_CACHE_HELPER[1]}" \
+       {HP_CACHE_READ_FD}<"/proc/self/fd/${HP_CACHE_HELPER[0]}" || return 2
+  if ! IFS= read -r -u "$HP_CACHE_READ_FD" reply || [[ "$reply" != ready ]]; then
+    echo 'error: host cache control could not be authorized; not starting the run' >&2
+    return 2
+  fi
+  export HP_CACHE_WRITE_FD HP_CACHE_READ_FD
+}
+
+hp_cold_cache_evict() (
+  local dir="$1" target="$2" ident reply guard
+  if (( EUID == 0 )); then
+    exec "$dir/cold-cache-host-helper.sh" --target "$target"
+  fi
+  # Serialize request/reply pairs on this session's private pipe inode.
+  # Each worker needs its own open file description for flock to exclude it.
+  exec {guard}<"/proc/self/fd/$HP_CACHE_READ_FD" || exit 1
+  flock --exclusive "$guard" || exit 1
+  [[ -f "$target" && ! -L "$target" ]] || exit 1
+  ident="$(stat --format='%d:%i:%s' -- "$target")" || exit 1
+  echo "eviction_started_utc=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+  echo "target_path=$target"
+  echo "target_device_inode_size=$ident"
+  echo 'drop_caches_value=3'
+  printf 'evict\n' >&"$HP_CACHE_WRITE_FD" && IFS= read -r -u "$HP_CACHE_READ_FD" reply &&
+    [[ "$reply" == done && "$(stat --format='%d:%i:%s' -- "$target")" == "$ident" ]] || exit 1
+  echo "eviction_completed_utc=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+)
+
 hp_cold_cache_extract_mincore_helper() {
   local image="$1"
   local output="$2"
@@ -32,17 +87,7 @@ hp_cold_cache_acquire_lock() {
   fi
   unset HP_COLD_CACHE_LOCK_HELD HP_COLD_CACHE_LOCK_FD
 
-  if (( EUID == 0 )); then
-    "$orchestrator_dir/cold-cache-host-helper.sh" --prepare-lock || return
-  else
-    command -v sudo >/dev/null || {
-      echo "error: --cold-cache requires sudo for host cache control" >&2
-      return 2
-    }
-    sudo --validate || return
-    sudo --non-interactive -- "$orchestrator_dir/cold-cache-host-helper.sh" \
-      --prepare-lock || return
-  fi
+  hp_cold_cache_authorize "$orchestrator_dir" || return
   [[ -f "$lock_path" && ! -L "$lock_path" \
       && "$(stat --format='%u:%g' -- "$lock_path")" == 0:0 ]] || {
     echo "error: invalid host-wide cold-cache lock" >&2
@@ -57,12 +102,6 @@ hp_cold_cache_acquire_lock() {
   fi
   export HP_COLD_CACHE_LOCK_HELD=1
   export HP_COLD_CACHE_LOCK_FD
-}
-
-hp_cold_cache_refresh_privilege() {
-  if (( EUID != 0 )); then
-    sudo --validate || return
-  fi
 }
 
 hp_cold_cache_validate_work_root() {
@@ -144,14 +183,9 @@ hp_cold_cache_run() {
     echo "target_bytes=$target_bytes"
     echo "target_sha256=$target_sha256"
     echo "mincore_helper_sha256=$(sha256sum -- "$mincore_helper" | awk '{print $1}')"
-    if (( EUID == 0 )); then
-      "$orchestrator_dir/cold-cache-host-helper.sh" --target "$target"
-    else
-      sudo --non-interactive -- "$orchestrator_dir/cold-cache-host-helper.sh" \
-        --target "$target"
-    fi
-    "$mincore_helper" --require-zero "$target"
-    echo "eviction_verified_utc=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+    hp_cold_cache_evict "$orchestrator_dir" "$target" &&
+    "$mincore_helper" --require-zero "$target" &&
+    echo "eviction_verified_utc=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" &&
     echo "cold_cache_status=PASS"
   } > "$temporary_evidence" || {
     local status=$?

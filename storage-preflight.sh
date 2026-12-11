@@ -52,17 +52,17 @@ done
 [[ "$duration" =~ ^[1-9][0-9]*$ ]] || usage_error "--duration must be a positive integer"
 [[ "$size" =~ ^[1-9][0-9]*$ ]] || usage_error "--size must be a positive integer"
 
-hp_host_dependencies_ensure "$script_dir" || exit 2
+hp_host_dependencies_ensure "$script_dir" true "$script_dir/storage-preflight.sh" "${original_argv[@]}" || exit 2
 command -v fio >/dev/null || die "trusted host fio is unavailable after dependency setup"
 command -v jq >/dev/null || die "trusted host jq is unavailable after dependency setup"
-hp_cold_cache_acquire_lock "$script_dir" || exit 2
-if ! docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
-  if (( EUID != 0 )) && command -v sudo >/dev/null; then
+if ! diagnostic="$(timeout 30 docker info --format '{{.ServerVersion}}' 2>&1)"; then
+  if (( EUID != 0 )) && [[ "$HP_DOCKER_SERVICE_SCOPE" == --system && "${diagnostic,,}" == *'permission denied'* ]] && command -v sudo >/dev/null; then
     echo "Docker daemon access requires elevation; invoking sudo..." >&2
     exec sudo -- "$script_dir/storage-preflight.sh" "${original_argv[@]}"
   fi
-  die "Docker daemon is unavailable"
+  die "Docker daemon is unavailable: $diagnostic"
 fi
+hp_cold_cache_acquire_lock "$script_dir" || exit 2
 [[ -d "$work_root" && ! -L "$work_root" && -w "$work_root" ]] || die "invalid work root: $work_root"
 mkdir -p -- "$results"
 results="$(realpath -- "$results")"
@@ -105,13 +105,7 @@ run_container() {
 }
 evict_file_cache() {
   local label="$1"
-  if (( EUID == 0 )); then
-    "$script_dir/cold-cache-host-helper.sh" --target "$target" \
-      > "$report_dir/cache-eviction-$label.env"
-  else
-    sudo -- "$script_dir/cold-cache-host-helper.sh" --target "$target" \
-      > "$report_dir/cache-eviction-$label.env"
-  fi
+  hp_cold_cache_evict "$script_dir" "$target" > "$report_dir/cache-eviction-$label.env"
 }
 
 run_host direct-host "$report_dir/direct-host.json" randread psync 1

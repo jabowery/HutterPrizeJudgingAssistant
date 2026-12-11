@@ -49,6 +49,8 @@ A formal run requires:
 
 - an x86-64 Linux host with at least 16 GiB RAM for serial execution, or 32
   GiB for the default adaptive two-worker workflow;
+- a local Docker Engine managed by systemd (`docker.service`, system-wide or
+  the selected rootless user service); Snap Docker is not supported;
 - a maintained Linux kernel providing seccomp, `no_new_privs`, Landlock ABI 3
   or newer, and an enforcing AppArmor or SELinux container profile;
 - `git` to obtain the recommended clone and permission to use `sudo` for
@@ -63,7 +65,10 @@ A formal run requires:
 On an `apt`-based host, the judging system invokes its separate trusted
 `install-host-dependencies.sh` helper through `sudo` when required. That helper
 installs and starts Docker Engine and installs Git LFS and the ordinary host
-utilities. Docker Compose is not used. Entrant build dependencies are installed
+utilities. An installed native Engine, including Docker CE, is reused. If the
+selected installation is Snap Docker, HPJA stops before downloading images:
+it does not remove the snap, migrate its volumes, or start a competing daemon.
+Docker Compose is not used. Entrant build dependencies are installed
 inside the declared qualification image, not on the host. The security
 preflight verifies the Docker and kernel confinement conditions before any
 entrant-provided code is unpacked or executed. Rootless Docker or user-namespace
@@ -449,9 +454,9 @@ customary password prompt is the only required interaction. Results created by
 the elevated process are returned to the invoking user's ownership.
 
 The qualification-only `benchmark.sh` and `qualify-archive.sh` wrappers use
-the same Docker-access behavior: invoke them as an ordinary user and they
-request `sudo` themselves only when access to the local Docker daemon requires
-it. Benchmarking builds only the common, entry-independent judging image; it
+the same behavior: invoke them as an ordinary user. Required host privileges
+are requested during startup, before Docker image downloads. Benchmarking
+builds only the common, entry-independent judging image; it
 does not require or inspect an entry source package.
 
 When given one entry directory, `qualify-archive.sh` reads its `entry.env` and
@@ -474,11 +479,13 @@ The Docker socket must not be made world-writable; access to it is
 root-equivalent. Contestant executables do not receive that access and run as
 UID 65532 in their execution containers.
 
-Cold-cache control requests `sudo` for the narrow
-`cold-cache-host-helper.sh`, even when the invoking user can already access
-Docker. The helper invokes `sync` and writes `3` to
-`/proc/sys/vm/drop_caches`; the residency verifier then runs without that
-elevation. Root permission is never granted to entrant-provided code.
+When the invoking user already has Docker access, the unprivileged workflow
+opens a run-scoped `sudo` session for `cold-cache-host-helper.sh` before
+downloading images. Subsequent cache evictions use that helper, not a cached
+sudo password or another prompt. It accepts only an eviction request (sync and
+drop clean caches), not commands or paths, and exits when the workflow closes
+its pipes. No sudoers or password-timeout changes are needed. Entrant code
+never receives these privileges.
 
 Before any entrant-provided code is unpacked, built, or executed, the
 orchestrator runs a host-security preflight. It rejects a non-Linux daemon, a
@@ -769,6 +776,7 @@ does not let an entrant declare its own score.
 ./tests/test-resource-units.sh
 ./tests/test-cold-cache.sh
 ./tests/test-docker-elevation.sh
+./tests/test-docker-service.sh
 ./tests/test-dependency-runtime.sh
 ./tests/test-qualify-archive.sh
 ./tests/test-judging-assistance.sh

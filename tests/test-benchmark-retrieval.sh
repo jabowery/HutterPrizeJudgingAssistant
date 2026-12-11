@@ -5,6 +5,9 @@ readonly project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly test_root="$(mktemp -d)"
 trap 'rm -rf -- "$test_root"' EXIT
 mkdir -p "$test_root/bin"
+install -m 0555 "$project_dir/tests/fixtures/docker-systemctl" "$test_root/bin/systemctl"
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
 
 cat > "$test_root/bin/docker" <<'EOF'
 #!/usr/bin/env bash

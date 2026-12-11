@@ -6,6 +6,7 @@ readonly -a original_argv=("$@")
 source "$script_dir/lib/prize-limits.sh"
 source "$script_dir/lib/qualification-os.sh"
 source "$script_dir/lib/host-dependencies.sh"
+source "$script_dir/lib/cold-cache.sh"
 image=""
 qualification_os="$HP_DEFAULT_QUALIFICATION_OS"
 results_path="$script_dir/Results"
@@ -69,6 +70,7 @@ require_docker_daemon() {
   if [[ "$diagnostic" == *"permission denied"* \
       || "$diagnostic" == *"Permission denied"* ]]; then
     if (( EUID != 0 )); then
+      [[ "${HP_DOCKER_SERVICE_SCOPE:---system}" == --system ]] || die "cannot access selected rootless Docker daemon"
       command -v sudo >/dev/null \
         || die "Docker access requires root, but sudo is not installed or is not in PATH"
       echo "Docker daemon access requires elevation; invoking sudo..." >&2
@@ -100,8 +102,13 @@ qualification_os_image="$(hp_qualification_os_image "$qualification_os")" \
   || usage_error "invalid qualification OS"
 image="${image:-$(hp_qualification_os_image_tag "$qualification_os")}" \
   || die "could not derive qualification image tag"
-hp_host_dependencies_ensure "$script_dir" >&2 || exit 2
+needs_cache=true
+[[ "$skip_storage_preflight" != true ]] || needs_cache=false
+hp_host_dependencies_ensure "$script_dir" "$needs_cache" "$script_dir/benchmark.sh" "${original_argv[@]}" || exit 2
 require_docker_daemon
+if [[ "$needs_cache" == true ]]; then
+  hp_cold_cache_authorize "$script_dir" || exit 2
+fi
 if [[ "$skip_build" == true ]]; then
   docker image inspect "$image" >/dev/null || die "Docker image does not exist: $image"
   hp_qualification_os_verify_image "$image" "$qualification_os" \

@@ -103,6 +103,7 @@ require_docker_daemon() {
   if [[ "$diagnostic" == *"permission denied"* \
       || "$diagnostic" == *"Permission denied"* ]]; then
     if (( EUID != 0 )); then
+      [[ "${HP_DOCKER_SERVICE_SCOPE:---system}" == --system ]] || die "cannot access selected rootless Docker daemon"
       command -v sudo >/dev/null \
         || die "Docker access requires root, but sudo is not installed or is not in PATH"
       echo "Docker daemon access requires elevation; invoking sudo..." >&2
@@ -395,7 +396,7 @@ entry_dir="$(realpath -- "$entry_dir")"
 readonly submission_entry_dir="$entry_dir"
 hp_entry_location_require_external_or_fixture "$script_dir" "$entry_dir" \
   || exit 2
-hp_host_dependencies_ensure "$script_dir" || exit 2
+hp_host_dependencies_ensure "$script_dir" true "$script_dir/judging_assistance.sh" "${original_argv[@]}" || exit 2
 require_docker_daemon
 work_root="${work_root:-$script_dir/Work}"
 mkdir -p -- "$work_root" || die "could not create work root: $work_root"
@@ -441,6 +442,9 @@ if [[ "$source_only" != true \
     || die "entry is missing declared submitted DECOMPRESSOR $HP_DECOMPRESSOR"
 fi
 
+if [[ "$cold_cache" != true ]]; then
+  hp_cold_cache_authorize "$script_dir" || exit 2  # storage preflight still evicts
+fi
 require_materialized_assets || exit 2
 
 [[ -e "$results_path" ]] || results_path_created=true

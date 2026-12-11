@@ -31,6 +31,7 @@ while (( $# > 0 )); do
 done
 
 (( EUID == 0 )) || die "must run as root"
+source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/docker-service.sh"
 [[ "${SUDO_UID:-}" =~ ^[0-9]+$ && "${SUDO_GID:-}" =~ ^[0-9]+$ ]] \
   || die "must be invoked through sudo by the SSH user"
 [[ "$work_root" == /* && "$work_root" != / ]] \
@@ -41,16 +42,20 @@ command -v apt-get >/dev/null 2>&1 \
 
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
+docker_state="$(hp_docker_system_setup_state)" || exit 2
+docker_packages=()
+if [[ "$docker_state" == missing ]] || ! command -v docker >/dev/null; then
+  docker_packages+=(docker.io)
+fi
 apt-get update
 apt-get dist-upgrade --yes
-apt-get install --yes --no-install-recommends \
-  apparmor bash ca-certificates coreutils curl diffutils docker.io file \
+apt-get install --yes --no-remove --no-install-recommends \
+  apparmor bash ca-certificates coreutils curl diffutils "${docker_packages[@]}" file \
   findutils fio git git-lfs grep gzip jq mawk openssh-client psmisc sed tar tmux \
   unzip util-linux
 
-if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-  systemctl enable --now docker
-fi
+systemctl enable --now docker.service
+systemctl is-active --quiet docker.service || die "docker.service did not start"
 git lfs install --system --skip-smudge
 
 mkdir -p -- "$work_root"

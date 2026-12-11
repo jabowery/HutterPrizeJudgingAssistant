@@ -21,6 +21,7 @@ hp_host_dependencies_ensure() { :; }
 EOF
 cat > "$repo/lib/cold-cache.sh" <<'EOF'
 hp_cold_cache_validate_work_root() { :; }
+hp_cold_cache_authorize() { :; }
 hp_cold_cache_acquire_lock() { :; }
 hp_cold_cache_extract_mincore_helper() { mkdir -p "$(dirname "$2")"; touch "$2"; }
 EOF

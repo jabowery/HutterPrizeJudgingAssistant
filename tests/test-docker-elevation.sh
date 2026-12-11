@@ -6,6 +6,9 @@ readonly test_dir="$(mktemp -d)"
 trap 'rm -rf -- "$test_dir"' EXIT
 
 mkdir -p "$test_dir/bin" "$test_dir/entry"
+install -m 0555 "$project_dir/tests/fixtures/docker-systemctl" "$test_dir/bin/systemctl"
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
 printf 'tiny reference\n' > "$test_dir/enwik9"
 printf '#!/bin/sh\nexit 0\n' > "$test_dir/entry/archive9"
 chmod 0555 "$test_dir/entry/archive9"
@@ -107,6 +110,7 @@ case "$1" in
     printf '%s\n' '27.0.0'
     ;;
   build)
+    [ -z "${SETUP_ORDER:-}" ] || echo build >> "$SETUP_ORDER"
     ;;
   image)
     if [ "$2" = inspect ]; then
@@ -158,8 +162,35 @@ hp_tool_assets_ensure() { echo 'fixture asset setup'; }
 hp_example_assets_ensure() { :; }
 EOF
 cat > "$repo/lib/host-dependencies.sh" <<'EOF'
-hp_host_dependencies_ensure() { echo 'fixture dependency setup'; }
+hp_host_dependencies_ensure() { echo 'fixture dependency setup' >&2; }
 EOF
+# Model an immediately expired sudo ticket: the helper may be authorized
+# once per run, never after the image build or by a later subprocess.
+cat > "$repo/cold-cache-host-helper.sh" <<'EOF'
+#!/bin/sh
+[ "${TEST_DENY_CACHE:-0}" = 0 ] || exit 74
+case "$1" in
+  --session)
+    echo authorized >> "$SETUP_ORDER"
+    echo ready
+    while read -r request; do
+      [ "$request" = evict ] || exit 95
+      echo eviction >> "$SETUP_ORDER"; echo done
+    done ;;
+  --prepare-lock) echo authorized >> "$SETUP_ORDER" ;;
+  --target) echo eviction >> "$SETUP_ORDER" ;;
+  *) exit 95 ;;
+esac
+EOF
+chmod +x "$repo/cold-cache-host-helper.sh"
+chmod u+w "$test_dir/bin/sudo"
+cat > "$test_dir/bin/sudo" <<'EOF'
+#!/bin/sh
+[ "$1" = -- ] && [ "$3" = --session ] && [ ! -s "$SETUP_ORDER" ] || exit 74
+shift
+exec "$@"
+EOF
+export SETUP_ORDER="$test_dir/setup-order"
 cat > "$repo/storage-preflight.sh" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -168,18 +199,33 @@ while (( $# )); do
   shift 2
 done
 printf '%s\n' "$root" >> "$STORAGE_CALLS"
+dir="$(dirname -- "$0")"
+source "$dir/lib/cold-cache.sh"
+hp_cold_cache_authorize "$dir"
+touch "$root/fake-target"
+hp_cold_cache_evict "$dir" "$root/fake-target"
 mkdir -p "$results/storage-preflight"
 printf 'profile_version=1\nwork_root=%s\n' "$root" | tee "$results/storage-preflight/summary.env"
 EOF
 chmod +x "$repo/storage-preflight.sh"
 export STORAGE_CALLS="$test_dir/storage-calls"
-PATH="$test_dir/bin:$PATH" "$repo/benchmark.sh" --skip-build \
+if TEST_DENY_CACHE=1 PATH="$test_dir/bin:$PATH" "$repo/benchmark.sh" \
+    --work-root "$test_dir/automatic-work" --results "$test_dir/denied-results" \
+    >"$test_dir/denied.out" 2>"$test_dir/denied.err"; then
+  echo 'cache authorization denial did not stop the benchmark' >&2; exit 1
+fi
+[[ ! -s "$SETUP_ORDER" && ! -e "$test_dir/denied-results" ]]
+PATH="$test_dir/bin:$PATH" "$repo/benchmark.sh" \
   --work-root "$test_dir/automatic-work" --results "$test_dir/standalone-results" \
-  > "$test_dir/score.stdout" 2> "$test_dir/score.stderr"
+  > "$test_dir/score.stdout" 2> "$test_dir/score.stderr" || { cat "$test_dir/score.stderr" >&2; exit 1; }
 cmp "$test_dir/score.stdout" <(printf '2000\n')
 grep -qx 'profile_version=1' "$test_dir/score.stderr"
+if (( EUID != 0 )); then
+  cmp "$SETUP_ORDER" <(printf '%s\n' authorized build eviction)
+fi
 cmp "$STORAGE_CALLS" <(printf '%s\n' "$test_dir/automatic-work")
 : > "$STORAGE_CALLS"
+: > "$SETUP_ORDER"
 
 set +e
 PATH="$test_dir/bin:$PATH" \

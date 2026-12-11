@@ -253,6 +253,7 @@ rm -rf -- "$separate_root"
 mkdir "$test_dir/fake-docker-bin"
 cat > "$test_dir/fake-docker-bin/docker" <<'EOF'
 #!/bin/sh
+if [ "$1" = context ]; then echo unix:///var/run/docker.sock; exit 0; fi
 echo 'permission denied while trying to connect to the docker API at unix:///var/run/docker.sock' >&2
 exit 1
 EOF

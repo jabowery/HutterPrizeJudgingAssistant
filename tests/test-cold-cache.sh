@@ -75,7 +75,10 @@ set +e
   readonly script_dir="$project_dir"
   source "$project_dir/lib/cold-cache.sh"
   unset HP_COLD_CACHE_LOCK_HELD HP_COLD_CACHE_LOCK_FD
-  sudo() { return 2; }
+  mkdir "$test_dir/bin"
+  printf '#!/bin/sh\nexit 2\n' > "$test_dir/bin/sudo"
+  chmod +x "$test_dir/bin/sudo"
+  PATH="$test_dir/bin:$PATH"
   hp_cold_cache_acquire_lock /definitely-missing
 ) >"$test_dir/readonly-lock.stdout" 2>"$test_dir/readonly-lock.stderr"
 readonly_lock_exit=$?

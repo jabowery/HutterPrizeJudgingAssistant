@@ -261,8 +261,6 @@ cold_cache_target_sha256=""
 if [[ "$cold_cache" == true ]]; then
   cold_cache_target_bytes="$(stat --format='%s' -- "$reference_path")"
   cold_cache_target_sha256="$(sha256sum -- "$reference_path" | awk '{print $1}')"
-  hp_cold_cache_refresh_privilege \
-    || die "could not authorize the imminent host cache eviction"
 fi
 
 active_container="$(docker create \

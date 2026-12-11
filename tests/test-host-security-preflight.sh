@@ -7,6 +7,8 @@ cleanup() { rm -rf -- "$test_dir"; }
 trap cleanup EXIT
 
 mkdir "$test_dir/bin"
+install -m 0555 "$project_dir/tests/fixtures/docker-systemctl" "$test_dir/bin/systemctl"
+unset DOCKER_HOST DOCKER_CONTEXT
 cat > "$test_dir/bin/docker" <<'EOF'
 #!/bin/sh
 set -eu
@@ -49,6 +51,8 @@ PATH="$test_dir/bin:$PATH" \
     --image test-image --report "$test_dir/pass.env" \
     > "$test_dir/pass.stdout" 2> "$test_dir/pass.stderr"
 grep -q '^preflight_status=PASS$' "$test_dir/pass.env"
+grep -qx 'docker_service_state=active' "$test_dir/pass.env"
+grep -qx 'docker_service_scope=system' "$test_dir/pass.env"
 grep -q "^orchestrator_kernel=$orchestrator_kernel$" "$test_dir/pass.env"
 grep -q "^docker_daemon_kernel=$orchestrator_kernel$" "$test_dir/pass.env"
 grep -q '^enforcing_lsm=apparmor$' "$test_dir/pass.env"

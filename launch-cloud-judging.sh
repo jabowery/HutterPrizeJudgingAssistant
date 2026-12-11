@@ -496,15 +496,19 @@ if [[ "$reuse_instance" == true ]]; then
   initialized_command="$(shell_join command -v \
     curl docker flock git git-lfs md5sum sha256sum tar tmux unzip) >/dev/null"
   initialized_command+=" && $(shell_join test -d "$remote_work_root")"
+  initialized_command+=" && systemctl is-active --quiet docker.service"
   ssh_remote "$initialized_command" 'Validating retained host initialization' \
     >/dev/null \
-    || die "retained instance is not fully initialized; delete it and launch a new instance"
+    || die "retained instance is not ready; check the host tools, active docker.service and work root before retrying"
 else
-  remote_bootstrap="/tmp/hutter-prize-bootstrap-$stamp.sh"
+  bootstrap_dir="$remote_home/hutter-prize-bootstrap-$stamp"
+  remote_bootstrap="$bootstrap_dir/cloud/bootstrap-ubuntu.sh"
   echo "Uploading and running the trusted Ubuntu bootstrap..." >&2
+  ssh_remote_once "$(shell_join mkdir -m 0700 -- "$bootstrap_dir") && $(shell_join mkdir -- "$bootstrap_dir/cloud" "$bootstrap_dir/lib")"
   scp_remote "$script_dir/cloud/bootstrap-ubuntu.sh" "$remote_bootstrap"
+  scp_remote "$script_dir/lib/docker-service.sh" "$bootstrap_dir/lib/docker-service.sh"
   bootstrap_command="$(shell_join sudo bash "$remote_bootstrap" \
-    --work-root "$remote_work_root") && $(shell_join rm -f "$remote_bootstrap")"
+    --work-root "$remote_work_root") && $(shell_join rm -f "$remote_bootstrap" "$bootstrap_dir/lib/docker-service.sh") && $(shell_join rmdir "$bootstrap_dir/cloud" "$bootstrap_dir/lib" "$bootstrap_dir")"
   # Do not retry a long package operation whose remote completion state is
   # unknowable after transport loss. A retained host can be explicitly resumed.
   ssh_remote_once "$bootstrap_command"
