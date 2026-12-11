@@ -257,18 +257,11 @@ likewise remains the post-run measurement recorded in the evidence.
 For a full submission, the default scheduler prepares the submitted
 decompressor and rebuilt compressor independently, evicts and verifies both
 inputs while neither container is running, and then releases both through one
-start gate. It requires two consecutive one-minute projections beyond the
-allowance before treating an early projection as a parallel-overflow signal.
-That signal cancels both diagnostic attempts and restarts submitted
-decompression serially so contention cannot decide qualification.
-
-If two consecutive decompressor status samples provide neither output-size nor
-kernel read-cursor progress, the scheduler stops that attempt and observes the
-compressor instead. If the compressor is also unobservable, it continues to
-run but the system emits an `OPERATOR_ATTENTION:` log record and writes
-`operator-attention.env`; an external watchdog can alert the human judge, who
-chooses whether to continue or terminate. A projection never causes a formal
-failure by itself. `--serial` disables this adaptive scheduling. Because two
+start gate. In serial and parallel runs, two consecutive one-minute samples
+with no usable projection, or two that project an overrun, trigger an
+`OPERATOR_ATTENTION:` notice. A forecast never fails, stops, or restarts a
+worker. If one parallel worker fails, the other continues and the operator is
+notified. Use `--serial` up front to avoid contention. Because two
 16 GiB execution cgroups cannot safely coexist on a 16 GiB host, adaptive mode
 requires at least 32 GiB of host RAM and automatically falls back to serial on
 a smaller machine.
@@ -462,8 +455,26 @@ does not require or inspect an entry source package.
 When given one entry directory, `qualify-archive.sh` reads its `entry.env` and
 uses the declared archive or decompressor, output name, arguments, payload, and
 qualification OS. Explicit artifact and OS options are overrides for diagnostic
-use, not information the human official must normally repeat. A legacy batch
-run lacking one unambiguous manifest must name its common artifacts explicitly.
+use, not information the human official must normally repeat. A batch run
+without one unambiguous manifest must specify its common executable and any
+required inputs.
+
+For a standalone archive without an `entry.env`, the output name is optional:
+
+```bash
+./qualify-archive.sh --executable archive9 /path/to/entry ./enwik9
+```
+
+After execution, a separate verifier compares the output with the reference,
+even if the archive exceeded its wall-time limit. When the named output is
+absent or no name was given, it looks for a single contestant-created regular
+file of the reference size in the top-level run directory. It excludes staged
+inputs, symlinks and non-plain filenames. If no file qualifies or the choice
+is ambiguous, it reports why no comparison was made. A match under a different
+name is reported as identical but does not satisfy a specified output name.
+The terminal, `report.txt` and `summary.tsv` show the reference comparison
+separately from the qualification status. The per-entry `verification.env`
+records the selected filename and, for same-size files, the checksums.
 
 Before an execution run, `qualify-archive.sh` automatically runs the
 containerized Geekbench calibration when neither `--geekbench-score` nor
@@ -693,8 +704,8 @@ stated at the beginning of this document.
 The established execution environment has 16 GiB total RAM with no swap. The
 10 GiB limit is evaluated against the greater of GNU `time`'s per-process peak
 and a trusted monitor's sampled aggregate RSS across concurrent descendant
-processes. The monitor terminates the complete tracked tree when its aggregate
-sample exceeds the limit. The execution cgroup's broader memory peak is also
+processes. An over-limit sample records a memory failure and notifies the
+operator without killing the process tree. The execution cgroup's broader memory peak is also
 retained as evidence; because that value includes filesystem cache, it is not
 misreported as RSS. Temporary disk is limited to 100 GB. These are fixed
 judging conditions; execution-environment RAM is not configurable. Human-readable
@@ -740,7 +751,18 @@ If the worker is killed before cleanup, the transcript and the files already
 written under `report/` remain in Results. The container may still be running;
 `container-id` identifies it. In that case reading protected reports may
 require sudo. Keep enough space on the Results filesystem for the live logs.
-Memory and disk violations remain terminating conditions.
+A formal disk overrun likewise fails qualification without terminating the
+process. If another burst of writes as large as one already observed between
+samples could exhaust the over-limit job's work filesystem (or free space
+cannot be measured), the host requests a
+reversible Docker pause to protect storage. The notice gives the container ID
+and resume command. A paused VM job still costs money. A compressor that exits
+successfully after a resource violation can still return its unqualified archive.
+
+Closing a terminal or losing an SSH connection is not a stop request. Ctrl-C
+or explicitly sending TERM to the workflow stops it. The fixed 16 GiB cgroup
+ceiling and sandbox restrictions still apply: the kernel can kill an
+out-of-memory task, and the sandbox will not allow unsafe execution to proceed.
 
 The proposed standard score is:
 
@@ -819,7 +841,7 @@ tool snapshots, and verified downloads without creating an instance. The
 integration tests generate their own
 small entries and alternate `entry.env` manifests under a temporary directory.
 Those synthetic entries cover tar and ZIP source packages, both official entry
-forms, parallel cancellation, memory/time/content failures, hidden build
+forms, parallel runs, memory/time/content failures, hidden build
 helpers, unknown manifest fields, strict rejection of a nested executable
 launch, and permitted descendant execution under the process-tree relaxation.
 In particular, the CPU-bound failure crosses a one-second limit, receives the

@@ -363,7 +363,9 @@ static void sample_tree_rss(void) {
   if (!memory_limit_exceeded && bytes > memory_limit_bytes) {
     memory_limit_exceeded = 1;
     record_event("memory-limit", 0, 0, "aggregate process-tree RSS exceeded");
-    kill_tasks();
+    if (memory_violation_fd >= 0 &&
+        pwrite(memory_violation_fd, "yes\n", 4, 0) != 4)
+      perror("exec-once: could not publish live memory violation");
   }
 }
 
@@ -759,5 +761,5 @@ int main(int argc, char **argv) {
     }
   }
   finish_evidence();
-  return memory_limit_exceeded ? 137 : root_exit;
+  return root_exit;
 }

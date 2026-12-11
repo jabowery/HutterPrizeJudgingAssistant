@@ -11,6 +11,7 @@ source "$script_dir/lib/resource-units.sh"
 source "$script_dir/lib/cold-cache.sh"
 source "$script_dir/lib/host-dependencies.sh"
 source "$script_dir/lib/judging-state.sh"
+source "$script_dir/lib/parallel-workers.sh"
 image=""
 entry_dir=""
 reference_path="$script_dir/enwik9"
@@ -41,6 +42,8 @@ compression_container_file=""
 results_path_created=false
 run_results=""
 work_capacity_error=""
+stop_requested=false
+waiting_for_start_gate=false
 
 usage() {
   cat <<'EOF'
@@ -73,8 +76,8 @@ Options:
   --disk-poll-seconds N      Default: 10
   --cpus N                   Default: 1
   --runtime-exec-policy P    process-tree (default) or strict diagnostic mode
-  --jobs N                   Long-running jobs: 1 or adaptive 2 (default: 2)
-  --serial                   Disable adaptive parallel screening
+  --jobs N                   Parallel worker slots when RAM permits (1 or 2; default: 2)
+  --serial                   Run one worker at a time
   --cold-cache               Enable cache control for a diagnostic run
   --source-only              Build, compress, and qualify only the generated archive
   --compression-only         Build and compress only; no decompression or qualification
@@ -212,8 +215,21 @@ run_serial_worker() {
 cleanup_all() {
   local hp_js_result=$?
   trap '' HUP INT TERM
-  cleanup_compression || :
-  cleanup_qualification || :
+  if [[ "$stop_requested" == true ]]; then
+    cleanup_compression || :
+    cleanup_qualification || :
+  elif [[ -n "$qualification_pid" || -n "$compression_pid" ]]; then
+    if [[ "$waiting_for_start_gate" == true ]]; then
+      # Neither timed invocation can have started.
+      cleanup_compression || :
+      cleanup_qualification || :
+    else
+      echo 'OPERATOR_ATTENTION: phase=workflow reason=orchestrator_exit; waiting for existing workers; Ctrl-C to stop.' >&2
+      trap 'cleanup_compression || :; cleanup_qualification || :' INT TERM
+      if [[ -n "$compression_pid" ]]; then wait "$compression_pid" || :; fi
+      if [[ -n "$qualification_pid" ]]; then wait "$qualification_pid" || :; fi
+    fi
+  fi
   cleanup_staged_entry
   hp_judging_state_write "${hp_judging_current_stage:-setup}" exited "$hp_js_result"
   restore_invoking_user_ownership
@@ -234,8 +250,8 @@ restore_invoking_user_ownership() {
   fi
 }
 trap cleanup_all EXIT
-trap 'exit 130' INT TERM
-trap 'exit 129' HUP
+trap 'stop_requested=true; exit 130' INT TERM
+trap '' HUP
 
 stage_fail() {
   local stage="$1"
@@ -254,39 +270,9 @@ stage_fail() {
   exit 1
 }
 
-adaptive_status_snapshot() {
-  local pointer_file="$1" status_file sample available overflow
-  [[ -r "$pointer_file" && ! -L "$pointer_file" ]] || return 1
-  IFS= read -r status_file < "$pointer_file" || return 1
-  case "$status_file" in
-    "$run_results"/submitted-decompression/*/submitted/report/runtime-status.env|\
-    "$run_results"/compression/*/compression-"$entry_name"/report/runtime-status.env) ;;
-    *) return 1 ;;
-  esac
-  [[ -f "$status_file" && ! -L "$status_file" ]] || return 1
-  sample="$(awk -F= '$1 == "sample_epoch" {print $2}' "$status_file")"
-  available="$(awk -F= '$1 == "projection_available" {print $2}' "$status_file")"
-  overflow="$(awk -F= '$1 == "projection_overflow" {print $2}' "$status_file")"
-  [[ "$sample" =~ ^[0-9]+$ ]] || return 1
-  [[ "$available" == yes || "$available" == no ]] || return 1
-  if [[ "$available" == yes ]]; then
-    [[ "$overflow" == yes || "$overflow" == no ]] || return 1
-  else
-    overflow=unavailable
-  fi
-  printf '%s\t%s\t%s\n' "$sample" "$available" "$overflow"
-}
 
 emit_operator_attention() {
-  local phase="$1" reason="$2" temporary message
-  case "$reason" in
-    *projection_exceeds_allowance)
-      message="the projected wall time exceeds the allowance"
-      ;;
-    *)
-      message="progress cannot be projected"
-      ;;
-  esac
+  local phase="$1" reason="$2" temporary
   temporary="$run_results/.operator-attention.env.$$"
   {
     echo "attention_required=yes"
@@ -298,8 +284,8 @@ emit_operator_attention() {
   } > "$temporary"
   chmod 0444 -- "$temporary"
   mv -f -- "$temporary" "$run_results/operator-attention.env"
-  printf 'OPERATOR_ATTENTION: phase=%s reason=%s; %s; inspect the run and choose whether to continue or terminate.\n' \
-    "$phase" "$reason" "$message" \
+  printf 'OPERATOR_ATTENTION: phase=%s reason=%s; the other parallel worker failed; this worker continues unless you stop it.\n' \
+    "$phase" "$reason" \
     | tee -a "$run_results/operator-attention.log" >&2
 }
 
@@ -688,7 +674,6 @@ compression_command=("$script_dir/compress-entry.sh" \
     "$entry_dir" "$compressor_exec_path" "$reference_path")
 
 compression_complete=false
-qualification_deferred=false
 adaptive_restart_serial=false
 qualification_projection=not_observed
 compression_projection=not_observed
@@ -698,7 +683,7 @@ if [[ "$source_only" == true || "$job_slots" == 1 ]]; then
     hp_judging_state_write submitted_decompression
     echo "[$entry_name] validating submitted decompression in serial mode" >&2
     if ! run_serial_worker qualification_pid "${qualification_command[@]}"; then
-      stage_fail submitted_decompression "submitted artifacts did not reproduce enwik9"
+      stage_fail submitted_decompression "submitted decompression did not qualify"
     fi
     submitted_qualification=pass
   fi
@@ -731,6 +716,7 @@ else
     --start-gate "$adaptive_gate" --ready-file "$compression_ready")
 
   echo "[$entry_name] staging submitted decompression and rebuilt compression for a coordinated start" >&2
+  waiting_for_start_gate=true
   "${qualification_adaptive_command[@]}" &
   qualification_pid=$!
   "${compression_adaptive_command[@]}" &
@@ -743,252 +729,21 @@ else
     stage_fail adaptive_start "a worker failed before the coordinated start"
   fi
   printf 'start\n' > "$adaptive_gate"
+  waiting_for_start_gate=false
   chmod 0400 -- "$adaptive_gate"
   echo "[$entry_name] submitted decompression and rebuilt compression started together" >&2
 
-  qualification_last_sample=""
-  compression_last_sample=""
-  qualification_unavailable_samples=0
-  compression_unavailable_samples=0
-  qualification_overflow_samples=0
-  compression_overflow_samples=0
-  qualification_projection=waiting
-  compression_projection=waiting
-  operator_attention_emitted=false
-
-  while [[ "$compression_complete" != true \
-      || "$submitted_qualification" != pass ]]; do
-    if [[ -n "$qualification_pid" ]] \
-        && ! kill -0 "$qualification_pid" 2>/dev/null; then
-      set +e
-      wait "$qualification_pid"
-      qualification_exit=$?
-      set -e
-      qualification_pid=""
-      if (( qualification_exit != 0 )); then
-        cleanup_compression
-        stage_fail submitted_decompression \
-          "submitted artifacts did not reproduce enwik9 (exit $qualification_exit)"
-      fi
-      submitted_qualification=pass
-      qualification_projection=completed
-    fi
-    if [[ -n "$compression_pid" ]] \
-        && ! kill -0 "$compression_pid" 2>/dev/null; then
-      set +e
-      wait "$compression_pid"
-      compression_exit=$?
-      set -e
-      compression_pid=""
-      if (( compression_exit != 0 )); then
-        cleanup_qualification
-        stage_fail compression "rebuilt compressor failed (exit $compression_exit)"
-      fi
-      compression_complete=true
-      compression_projection=completed
-    fi
-
-    if [[ -n "$qualification_pid" ]] \
-        && snapshot="$(adaptive_status_snapshot \
-          "$qualification_status_pointer")"; then
-      IFS=$'\t' read -r sample available overflow <<< "$snapshot"
-      if [[ "$sample" != "$qualification_last_sample" ]]; then
-        qualification_last_sample="$sample"
-        if [[ "$available" == yes ]]; then
-          qualification_projection=within
-          qualification_unavailable_samples=0
-          if [[ "$overflow" == yes ]]; then
-            qualification_projection=overflow
-            qualification_overflow_samples=$((qualification_overflow_samples + 1))
-            if (( qualification_overflow_samples >= 2 )); then
-              adaptive_restart_serial=true
-            fi
-          else
-            qualification_overflow_samples=0
-          fi
-        else
-          qualification_overflow_samples=0
-          qualification_unavailable_samples=$((qualification_unavailable_samples + 1))
-          if (( qualification_unavailable_samples >= 2 )); then
-            qualification_projection=unavailable
-            echo "[$entry_name] submitted decompression exposed no usable progress projection; stopping its parallel attempt" >&2
-            cleanup_qualification
-            submitted_qualification=deferred_progress_unavailable
-            qualification_deferred=true
-          fi
-        fi
-      fi
-    fi
-
-    if [[ -n "$compression_pid" ]] \
-        && snapshot="$(adaptive_status_snapshot \
-          "$compression_status_pointer")"; then
-      IFS=$'\t' read -r sample available overflow <<< "$snapshot"
-      if [[ "$sample" != "$compression_last_sample" ]]; then
-        compression_last_sample="$sample"
-        if [[ "$available" == yes ]]; then
-          compression_projection=within
-          compression_unavailable_samples=0
-          if [[ "$overflow" == yes ]]; then
-            compression_projection=overflow
-            compression_overflow_samples=$((compression_overflow_samples + 1))
-            if (( compression_overflow_samples >= 2 )); then
-              adaptive_restart_serial=true
-            fi
-          else
-            compression_overflow_samples=0
-          fi
-        else
-          compression_overflow_samples=0
-          compression_unavailable_samples=$((compression_unavailable_samples + 1))
-          if (( compression_unavailable_samples >= 2 )); then
-            compression_projection=unavailable
-            if [[ "$qualification_deferred" == true \
-                && "$operator_attention_emitted" != true ]]; then
-              emit_operator_attention compressor \
-                both_parallel_phases_lack_progress_projection
-              operator_attention_emitted=true
-            fi
-          fi
-        fi
-      fi
-    fi
-
-    if [[ "$qualification_deferred" == true \
-        && "$compression_projection" == unavailable \
-        && "$operator_attention_emitted" != true ]]; then
-      emit_operator_attention compressor \
-        both_parallel_phases_lack_progress_projection
-      operator_attention_emitted=true
-    fi
-
-    if [[ "$adaptive_restart_serial" == true ]]; then
-      echo "[$entry_name] a parallel projection exceeds the allowance; restarting in serial mode with submitted decompression first" >&2
-      cleanup_compression
-      cleanup_qualification
-      submitted_qualification=restart_required
-      break
-    fi
-    if [[ "$compression_complete" == true \
-        && ( "$submitted_qualification" == pass \
-          || "$qualification_deferred" == true ) ]]; then
-      break
-    fi
-    sleep 2
-  done
-
+  hp_wait_parallel_workers
   rm -f -- "$adaptive_gate" "$qualification_ready" "$compression_ready" \
-    "$qualification_status_pointer" "$compression_status_pointer" \
-    "$qualification_container_file" "$compression_container_file"
-
-  if [[ "$adaptive_restart_serial" == true ]]; then
-    execution_mode=adaptive-serial-restart
+    "$qualification_status_pointer" "$compression_status_pointer"
+  if (( qualification_exit != 0 )); then
+    stage_fail submitted_decompression "submitted decompression did not qualify (exit $qualification_exit); compression exit $compression_exit"
   fi
-
-  if [[ "$submitted_qualification" != pass \
-      && ! ( "$qualification_deferred" == true \
-        && "$compression_complete" == true ) ]]; then
-    serial_qualification_status="$adaptive_dir/serial-decompressor-status.path"
-    qualification_serial_command=("${qualification_command[@]}"
-      --status-path-file "$serial_qualification_status")
-    echo "[$entry_name] starting submitted decompression serially" >&2
-    "${qualification_serial_command[@]}" &
-    qualification_pid=$!
-    serial_last_sample=""
-    serial_unavailable_samples=0
-    serial_qualification_unobservable=false
-    while kill -0 "$qualification_pid" 2>/dev/null; do
-      if snapshot="$(adaptive_status_snapshot \
-          "$serial_qualification_status")"; then
-        IFS=$'\t' read -r sample available overflow <<< "$snapshot"
-        if [[ "$sample" != "$serial_last_sample" ]]; then
-          serial_last_sample="$sample"
-          if [[ "$available" == yes ]]; then
-            if [[ "$overflow" == yes ]]; then
-              emit_operator_attention submitted_decompression \
-                serial_projection_exceeds_allowance
-            fi
-            break
-          fi
-          serial_unavailable_samples=$((serial_unavailable_samples + 1))
-          if (( serial_unavailable_samples >= 2 )); then
-            serial_qualification_unobservable=true
-            break
-          fi
-        fi
-      fi
-      sleep 2
-    done
-    if [[ "$serial_qualification_unobservable" == true ]]; then
-      echo "[$entry_name] submitted decompression still exposes no projection; stopping it and testing compression serially" >&2
-      cleanup_qualification
-      submitted_qualification=deferred_progress_unavailable
-      qualification_deferred=true
-    else
-      set +e
-      wait "$qualification_pid"
-      qualification_exit=$?
-      set -e
-      qualification_pid=""
-      (( qualification_exit == 0 )) \
-        || stage_fail submitted_decompression \
-          "submitted artifacts did not reproduce enwik9 (exit $qualification_exit)"
-      submitted_qualification=pass
-      qualification_deferred=false
-    fi
-    rm -f -- "$serial_qualification_status" "$qualification_container_file"
-  fi
-
-  if [[ "$compression_complete" != true ]]; then
-    serial_compression_status="$adaptive_dir/serial-compressor-status.path"
-    compression_container_file="$adaptive_dir/serial-compressor-container-id"
-    compression_serial_command=("${compression_command[@]}"
-      --container-id-file "$compression_container_file"
-      --status-path-file "$serial_compression_status")
-    echo "[$entry_name] starting rebuilt compression serially" >&2
-    "${compression_serial_command[@]}" &
-    compression_pid=$!
-    serial_last_sample=""
-    serial_unavailable_samples=0
-    while kill -0 "$compression_pid" 2>/dev/null; do
-      if snapshot="$(adaptive_status_snapshot "$serial_compression_status")"; then
-        IFS=$'\t' read -r sample available overflow <<< "$snapshot"
-        if [[ "$sample" != "$serial_last_sample" ]]; then
-          serial_last_sample="$sample"
-          if [[ "$available" == yes ]]; then
-            [[ "$overflow" != yes ]] \
-              || emit_operator_attention compression \
-                serial_projection_exceeds_allowance
-            break
-          fi
-          serial_unavailable_samples=$((serial_unavailable_samples + 1))
-          if (( serial_unavailable_samples >= 2 )); then
-            emit_operator_attention compression \
-              compressor_progress_projection_unavailable
-            break
-          fi
-        fi
-      fi
-      sleep 2
-    done
-    set +e
-    wait "$compression_pid"
-    compression_exit=$?
-    set -e
-    compression_pid=""
-    (( compression_exit == 0 )) \
-      || stage_fail compression "rebuilt compressor failed (exit $compression_exit)"
-    compression_complete=true
-    rm -f -- "$serial_compression_status" "$compression_container_file"
-  fi
-
-  if [[ "$submitted_qualification" != pass ]]; then
-    echo "[$entry_name] rebuilt compression completed; retrying submitted decompression for qualification" >&2
-    if ! "${qualification_command[@]}"; then
-      stage_fail submitted_decompression "submitted artifacts did not reproduce enwik9"
-    fi
-    submitted_qualification=pass
-  fi
+  (( compression_exit == 0 )) || stage_fail compression "rebuilt compressor failed (exit $compression_exit)"
+  submitted_qualification=pass
+  compression_complete=true
+  qualification_projection=completed
+  compression_projection=completed
 fi
 
 generated_sha256="$(sha256sum "$generated_archive" | awk '{print $1}')"
@@ -1064,7 +819,7 @@ else
   generated_qualification+=("$generated_qualification_dir" "$reference_path")
   hp_judging_state_write generated_decompression
   if ! run_serial_worker qualification_pid "${generated_qualification[@]}"; then
-    stage_fail generated_decompression "differing generated archive did not reproduce enwik9"
+    stage_fail generated_decompression "generated archive decompression did not qualify"
   fi
   second_decompression=pass
 fi
@@ -1121,7 +876,12 @@ fi
   echo "adaptive_restart_serial=$adaptive_restart_serial"
   echo "qualification_projection=$qualification_projection"
   echo "compression_projection=$compression_projection"
-  echo "operator_attention=$([[ -f "$run_results/operator-attention.env" ]] && echo yes || echo no)"
+  operator_attention=no
+  for notice in "$run_results/operator-attention.env" \
+      "$run_results"/{submitted-decompression,compression,generated-decompression}/*/*/operator-attention.env; do
+    if [[ -f "$notice" ]]; then operator_attention=yes; break; fi
+  done
+  echo "operator_attention=$operator_attention"
   echo "common_image=$image"
   echo "common_image_id=$(docker image inspect "$image" --format '{{.Id}}')"
   echo "dependency_build_image=$dependency_build_image"
@@ -1185,8 +945,8 @@ fi
   echo "Qualification image: $qualification_os_image"
   echo "Disk: $(hp_format_gb "$disk_limit_bytes")"
   echo "Execution mode: $execution_mode ($job_slots long-running job slots)"
-  if [[ -f "$run_results/operator-attention.env" ]]; then
-    echo "Operator attention issued: yes (see operator-attention.env)"
+  if [[ "$operator_attention" == yes ]]; then
+    echo "Operator attention issued: yes (see operator-attention.env in the run or worker results)"
   fi
   echo "Runtime executable policy: $runtime_exec_policy"
   echo "Cold cache: $cold_cache"

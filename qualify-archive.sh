@@ -62,7 +62,8 @@ Usage:
 Qualify the archive declared by entry.env when ENTRIES_DIR is one entry
 directory (or --entry selects one child). Explicit artifact options override
 the manifest. Batch runs without one unambiguous manifest require explicit
-artifact options.
+executable/input options. Without an output name, the verifier looks for a
+unique contestant-created file of the reference size.
 
 A manifest-bearing entry directory must be outside this repository. The sole
 exception is the public examples/well-formed-entry procedural fixture.
@@ -76,7 +77,7 @@ Options:
   --arguments-file FILE      Literal argument vector, one argument per line
   --payload-file FILE        Optional read-only input payload
   --payload-name NAME        Entrant-declared basename for that payload
-  --output NAME              Override the manifest-declared output basename
+  --output NAME              Expected output basename (default: manifest or discover)
   --geekbench-score N        Reuse a verified score instead of calibrating
   --time-limit-seconds N     Override 70000/T and skip calibration
   --memory-limit-bytes N     Formal peak-RSS limit (default: 10 GiB)
@@ -193,7 +194,7 @@ cleanup_active() {
 trap cleanup_active EXIT
 trap 'hp_worker_signal=INT; exit 130' INT
 trap 'hp_worker_signal=TERM; exit 143' TERM
-trap 'hp_worker_signal=HUP; exit 129' HUP
+trap '' HUP
 
 require_value() {
   (( $# >= 2 )) || usage_error "$1 requires a value"
@@ -531,8 +532,9 @@ if [[ -n "$payload_file" ]]; then
 elif [[ -n "$payload_name" ]]; then
   usage_error "--payload-name requires --payload-file"
 fi
-[[ -n "$expected_output" && "$expected_output" =~ ^[A-Za-z0-9._-]+$ ]] \
-  || usage_error "--output is required without one unambiguous entry.env and must be a plain file name"
+[[ -z "$expected_output" || ( "$expected_output" =~ ^[A-Za-z0-9._-]+$ &&
+    "$expected_output" != . && "$expected_output" != .. ) ]] \
+  || usage_error "--output must be a plain file name"
 
 if [[ "$preflight_only" != true ]]; then
   needs_cache=false
@@ -561,6 +563,9 @@ if [[ "$preflight_only" != true ]]; then
       || die "Docker image does not exist: $image"
     hp_qualification_os_verify_image "$image" "$qualification_os" \
       || die "Docker image does not match --qualification-os"
+    hp_require_notification_runtime "$image" || exit 2
+    [[ "$(docker image inspect --format '{{index .Config.Labels "org.hutterprize.output-verifier"}}' "$image")" == discovery-v1 ]] \
+      || die "image lacks post-run output discovery; rebuild it before qualification (omit --skip-build for the common image)"
   fi
 
   [[ -d "$work_root" && ! -L "$work_root" ]] \
@@ -616,7 +621,7 @@ if [[ "$preflight_only" != true ]]; then
 fi
 
 summary_file="$run_results/summary.tsv"
-printf 'entry\tstatus\tarchive_bytes\tcompressor_bytes\ttotal_bytes\timprovement_percent\tresult_dir\n' \
+printf 'entry\tstatus\tarchive_bytes\tcompressor_bytes\ttotal_bytes\timprovement_percent\tresult_dir\treference_comparison\n' \
   > "$summary_file"
 
 image_id="not-built"
@@ -649,7 +654,7 @@ for entry_dir in "${entry_dirs[@]}"; do
 
   if [[ ! -f "$archive_path" || -L "$archive_path" ]]; then
     echo "[$entry_name] FAIL_PREFLIGHT: missing regular $archive_name" >&2
-    printf '%s\tFAIL_PREFLIGHT\t\t\t\t\t%s\n' \
+    printf '%s\tFAIL_PREFLIGHT\t\t\t\t\t%s\tnot run\n' \
       "$entry_name" "$entry_results" >> "$summary_file"
     overall_status=1
     continue
@@ -725,7 +730,7 @@ for entry_dir in "${entry_dirs[@]}"; do
   if [[ "$preflight_only" == true ]]; then
     status=PREFLIGHT_OK
     echo "[$entry_name] $status: archive is $archive_bytes bytes"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\tnot run\n' \
       "$entry_name" "$status" "$archive_bytes" "$compressor_bytes" \
       "$total_bytes" "$improvement_percent" "$entry_results" >> "$summary_file"
     continue
@@ -867,27 +872,49 @@ for entry_dir in "${entry_dirs[@]}"; do
   container_exit_code="$(read_report "$entry_results/container-exit-code")"
   oom_killed="$(docker inspect "$active_container" --format '{{.State.OOMKilled}}')"
 
-  verification_output=""
-  verification_exit=1
-  if [[ -r "$entry_results/report/output_name" ]]; then
-    set +e
-    verification_output="$(docker run --rm \
+  # Check the stopped work tree before cleanup, independently of exit status,
+  # timeout, or whether the supervisor ever published a final output report.
+  verification_file="$entry_results/verification.env"
+  verification_exit=0
+  docker run --rm \
       --network none \
       --read-only \
       --cap-drop ALL \
       --cap-add DAC_READ_SEARCH \
       --security-opt no-new-privileges=true \
       "${work_mount_ro[@]}" \
-      --mount "$hp_report_mount,readonly" \
       --mount "type=bind,source=$reference_path,target=/reference/enwik9,readonly" \
-      "$image" /usr/local/bin/verify-output 2>&1)"
-    verification_exit=$?
-    set -e
-    printf '%s\n' "$verification_output" > "$entry_results/verification.env"
-  fi
+      --env "EXPECTED_OUTPUT=$expected_output" \
+      "$image" /usr/local/bin/verify-output \
+      > "$verification_file" 2> "$entry_results/verification.log" || verification_exit=$?
   hp_evidence_close || die "worker report handoff failed"
   resource_violation="$(read_report "$entry_results/resource_violation")"
-  output_status="$(read_report "$entry_results/output_status")"
+
+  comparison_reason="$(sed -n 's/^reason=//p' "$verification_file")"
+  if [[ -z "$comparison_reason" ]]; then
+    comparison_reason=verifier_error
+    printf 'verification=not_checked\nreason=%s\n' "$comparison_reason" >> "$verification_file"
+  fi
+  actual_output="$(sed -n 's/^output_name=//p' "$verification_file")"
+  case "$verification_exit:$comparison_reason" in
+    0:identical) comparison="identical ($actual_output)" ;;
+    1:content_mismatch|1:size_mismatch) comparison="different ($actual_output: $comparison_reason)" ;;
+    *) comparison="not checked ($comparison_reason)" ;;
+  esac
+  if [[ -n "$expected_output" && -n "$actual_output" && "$expected_output" != "$actual_output" ]]; then
+    comparison+="; expected filename $expected_output"
+  fi
+  # Preserve the flat output evidence also used by older report consumers.
+  if [[ -n "$actual_output" ]]; then
+    printf '%s\n' "$actual_output" > "$entry_results/output_name"
+    sed -n 's/^output_bytes=//p' "$verification_file" > "$entry_results/output.bytes"
+    if grep -q '^output_sha256=' "$verification_file"; then
+      sed -n 's/^output_sha256=//p' "$verification_file" > "$entry_results/output.sha256"
+    fi
+    echo found > "$entry_results/output_status"
+  else
+    printf '%s\n' "$comparison_reason" > "$entry_results/output_status"
+  fi
 
   if [[ "$oom_killed" == true ]]; then
     status=FAIL_MEMORY
@@ -899,22 +926,26 @@ for entry_dir in "${entry_dirs[@]}"; do
     status=FAIL_MEMORY
   elif [[ "$container_exit_code" != 0 ]]; then
     status=FAIL_EXECUTION
-  elif [[ "$output_status" != found ]]; then
+  elif [[ "$comparison_reason" == verifier_error || "$verification_exit" -gt 1 ]]; then
+    status=FAIL_VERIFICATION
+  elif [[ -z "$actual_output" || ( -n "$expected_output" && "$expected_output" != "$actual_output" ) ]]; then
     status=FAIL_OUTPUT
-  elif (( verification_exit != 0 )); then
+  elif [[ "$comparison_reason" == content_mismatch || "$comparison_reason" == size_mismatch ]]; then
     status=FAIL_MISMATCH
+  elif [[ "$verification_exit:$comparison_reason" != 0:identical ]]; then
+    status=FAIL_VERIFICATION
   else
     status=PASS
   fi
 
-  echo "[$entry_name] $status"
+  echo "[$entry_name] $status; reference comparison: $comparison"
   if [[ "$status" != PASS ]]; then
     overall_status=1
   fi
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$entry_name" "$status" "$archive_bytes" "$compressor_bytes" \
-    "$total_bytes" "$improvement_percent" "$entry_results" >> "$summary_file"
+    "$total_bytes" "$improvement_percent" "$entry_results" "$comparison" >> "$summary_file"
 
   docker rm "$active_container" >/dev/null
   active_container=""

@@ -192,8 +192,9 @@ not grant additional resources.
   tree, including unpacked executables.
 - Crossing the wall-time allowance records a failed result and notifies the
   operator, but the complete process tree continues until it exits or the
-  operator terminates it. Memory and disk violations terminate the complete
-  process tree.
+  operator terminates it. Formal RSS and disk violations also notify without
+  terminating the tree. This does not disable the kernel's cgroup memory
+  ceiling, host-storage safeguards, or enforcement of the isolation policy.
 - Network and privilege restrictions apply to every descendant.
 
 ## Phase closure and outside information

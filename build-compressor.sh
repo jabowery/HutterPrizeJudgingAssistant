@@ -16,6 +16,7 @@ skip_base_build=false
 dependency_build_image_override=""
 active_container=""
 active_work_dir=""
+stop_requested=false
 
 usage() {
   cat <<'EOF'
@@ -47,7 +48,14 @@ usage_error() {
   exit 2
 }
 cleanup() {
-  [[ -z "$active_container" ]] || docker rm --force "$active_container" >/dev/null 2>&1 || true
+  if [[ -n "$active_container" ]]; then
+    local -a rm_args=()
+    if [[ "$stop_requested" == true ]]; then rm_args+=(--force); fi
+    if ! docker rm "${rm_args[@]}" "$active_container" >/dev/null; then
+      echo "OPERATOR_ATTENTION: phase=build reason=container_cleanup_unconfirmed; inspect $active_container; retaining work at $active_work_dir." >&2
+      return 1
+    fi
+  fi
   if [[ -n "$active_work_dir" && -d "$active_work_dir" ]]; then
     docker run --rm --network none \
       --mount "type=bind,source=$active_work_dir,target=/work" \
@@ -56,7 +64,8 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'stop_requested=true; exit 130' INT TERM
+trap '' HUP
 
 while (( $# > 0 )); do
   case "$1" in

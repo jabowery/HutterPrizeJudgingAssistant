@@ -90,4 +90,6 @@ RUN chmod 0555 \
 
 WORKDIR /work
 
+LABEL org.hutterprize.output-verifier="discovery-v1"
+LABEL org.hutterprize.runtime-decisions="notice-v1"
 CMD ["/usr/local/bin/run-archive"]

@@ -9,6 +9,10 @@ hp_worker_signal=
 hp_evidence_open() {
   mkdir -m 0700 -- "$1/report"
   (umask 077; set -C; : > "$1/container.log")
+  # The supervisor's report directory can become unreadable to a non-root
+  # Docker client. Keep a host-owned handle to this one trusted request.
+  (umask 077; set -C; : > "$1/.storage-guard")
+  ln -- "$1/.storage-guard" "$1/report/storage-guard"
   hp_evidence_dir=$1
   hp_report_mount="type=bind,source=$1/report,target=/work/report"
   hp_transcript_mount="type=bind,source=$1/container.log,target=/work/report/.transcript"
@@ -17,7 +21,7 @@ hp_evidence_open() {
 # Also works with already-built trusted runtime images. Keep the transcript
 # owned by the host caller; the container's root group can append to it.
 hp_evidence_init=(/bin/sh -ec '
-  chown 0:0 /work/report
+  chown 0:0 /work/report /work/report/storage-guard
   chgrp 0 /work/report/.transcript
   chmod 0660 /work/report/.transcript
   exec "$0"
@@ -31,7 +35,13 @@ hp_evidence_created() {
 
 hp_evidence_remove_container() {
   local remaining
-  docker rm --force "$active_container" >/dev/null && return 0
+  # An observation/CLI error is not permission to kill an active container.
+  # Docker itself atomically refuses ordinary rm on a running container.
+  if [[ -n "$hp_worker_signal" ]]; then
+    docker rm --force "$active_container" >/dev/null && return 0
+  else
+    docker rm "$active_container" >/dev/null && return 0
+  fi
   # External removal is harmless to the report mount. Distinguish it from
   # an unreachable daemon: never reorganize files that may still be open.
   remaining="$(docker ps --all --quiet --no-trunc --filter "id=$active_container")" &&
@@ -39,14 +49,38 @@ hp_evidence_remove_container() {
 }
 
 hp_evidence_wait() {
-  local code
-  docker wait "$active_container" > "$hp_evidence_dir/.docker-wait" \
-    2>> "$hp_evidence_dir/container.log" &
+  local code guard_handled=false
+  (
+    warned=false
+    while :; do
+      if docker wait "$active_container" > "$hp_evidence_dir/.docker-wait" &&
+          IFS= read -r code < "$hp_evidence_dir/.docker-wait" && [[ $code =~ ^[0-9]+$ ]]; then exit 0; fi
+      # A lost observation is not an exit. Keep the worker here so it can
+      # still verify/export the eventual result after the daemon reconnects.
+      if remaining="$(docker ps -aq --no-trunc --filter "id=$active_container")" &&
+          [[ -z "$remaining" ]]; then exit 1; fi
+      if [[ $warned == false ]]; then
+        echo 'OPERATOR_ATTENTION: phase=workflow reason=observation_lost; retrying Docker wait without stopping the computation.' >&2
+        warned=true
+      fi
+      sleep 5
+    done
+  ) 2>> "$hp_evidence_dir/container.log" &
   hp_wait_pid=$!
   # The terminal is a reader, never a prerequisite for recording a byte.
   tail -c +1 --follow --sleep-interval=0.1 --pid="$hp_wait_pid" \
     -- "$hp_evidence_dir/container.log" >&2 &
   hp_viewer_pid=$!
+  while kill -0 "$hp_wait_pid" 2>/dev/null; do
+    if [[ "$guard_handled" == false && -s "$hp_evidence_dir/.storage-guard" ]]; then
+      if docker pause "$active_container" >/dev/null 2>> "$hp_evidence_dir/container.log"; then
+        printf 'OPERATOR_ATTENTION: phase=storage reason=work_filesystem_at_risk; container %s paused, not terminated. Provide free storage before running docker unpause %s, or press Ctrl-C to stop. VM billing continues.\n' \
+          "$active_container" "$active_container" >> "$hp_evidence_dir/container.log"
+        guard_handled=true
+      fi
+    fi
+    sleep 1
+  done
   wait "$hp_wait_pid" || return 1
   hp_wait_pid=
   wait "$hp_viewer_pid" || :
@@ -87,7 +121,12 @@ hp_evidence_cleanup() {
         ! -s "$hp_evidence_dir/container-inspect.json" ) ]]; then
     printf 'worker_exit=%s\nsignal=%s\n' "$rc" "${hp_worker_signal:-none}" \
       > "$hp_evidence_dir/interruption.env"
-    docker kill "$active_container" >/dev/null 2>&1 || :
+    if [[ -n "$hp_worker_signal" ]]; then
+      docker kill "$active_container" >/dev/null 2>&1 || :
+    else
+      printf 'OPERATOR_ATTENTION: phase=workflow reason=worker_error; inspect container %s and evidence at %s; no stop requested.\n' \
+        "$active_container" "$hp_evidence_dir" | tee -a "$hp_evidence_dir/container.log" >&2
+    fi
     if docker inspect "$active_container" > "$hp_evidence_dir/.inspect"; then
       mv -fT -- "$hp_evidence_dir/.inspect" "$hp_evidence_dir/container-inspect.json"
       state="$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$active_container")" || state=
@@ -111,6 +150,6 @@ hp_evidence_close() {
     echo "error: could not finish publishing evidence; retained in $hp_evidence_dir/report" >&2
     return 1
   }
-  rm -f -- "$hp_evidence_dir/.docker-wait" "$hp_evidence_dir/.inspect"
+  rm -f -- "$hp_evidence_dir/.docker-wait" "$hp_evidence_dir/.inspect" "$hp_evidence_dir/.storage-guard"
   hp_evidence_dir=
 }

@@ -5,6 +5,11 @@ readonly project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly test_dir="$(mktemp -d)"
 trap 'rm -rf -- "$test_dir"' EXIT
 
+# Small diagnostic fixtures do not need fio or host-wide cache eviction.
+# Optionally use an independently tagged, already-built test image.
+qualify=("$project_dir/qualify-archive.sh" --skip-storage-preflight --work-root "$test_dir/work")
+if (( $# )); then qualify+=(--skip-build --image "$1"); fi
+
 mkdir -p \
   "$test_dir/Entries/Good" \
   "$test_dir/Entries/Fork" \
@@ -116,18 +121,20 @@ EOF
 
 cat > "$test_dir/Entries/AggregateMemory/archive9" <<'EOF'
 #!/bin/sh
-allocate_forever() {
+allocate_and_finish() {
   allocation=x
   i=0
   while [ "$i" -lt 22 ]; do
     allocation=$allocation$allocation
     i=$((i + 1))
   done
-  while :; do :; done
+  i=0
+  while [ "$i" -lt 800000 ]; do i=$((i + 1)); done
 }
-allocate_forever &
-allocate_forever &
+allocate_and_finish &
+allocate_and_finish &
 wait
+printf 'small judging fixture\n' > data9
 EOF
 
 chmod 0555 \
@@ -142,7 +149,7 @@ chmod 0555 \
 readonly fixture_size="$(stat --format='%s' "$test_dir/enwik9")"
 
 set +e
-"$project_dir/qualify-archive.sh" \
+"${qualify[@]}" \
   --executable archive9 \
   --output data9 \
   --entry Good \
@@ -151,7 +158,6 @@ set +e
   --memory-limit-bytes 134217728 \
   --disk-limit-bytes 104857600 \
   --disk-poll-seconds 1 \
-  --work-root "$test_dir/work" \
   --results "$test_dir/good-results" \
   "$test_dir/Entries" "$test_dir/enwik9"
 good_exit=$?
@@ -185,10 +191,9 @@ grep -q '"Memory": 17179869184' "$good_inspect"
 grep -q '"MemorySwap": 17179869184' "$good_inspect"
 
 set +e
-"$project_dir/qualify-archive.sh" \
+"${qualify[@]}" \
   --skip-build \
   --executable archive9 \
-  --output data9 \
   --entry Fork \
   --expected-size "$fixture_size" \
   --time-limit-seconds 30 \
@@ -208,9 +213,27 @@ if (( fork_exit != 0 )); then
 fi
 fork_summary="$(find "$test_dir/fork-results" -name summary.tsv -type f -print -quit)"
 grep -q $'^Fork\tPASS\t' "$fork_summary"
+grep -q $'\tidentical (data9)$' "$fork_summary"
+
+# A typo must not lose the comparison or silently satisfy the name contract.
+if "${qualify[@]}" --skip-build --executable archive9 --output wrong_name \
+    --expected-size "$fixture_size" --time-limit-seconds 30 \
+    --disk-limit-bytes 104857600 --disk-poll-seconds 1 --results "$test_dir/typo" \
+    "$test_dir/Entries/Fork" "$test_dir/enwik9"; then exit 1; fi
+grep -q $'^Fork\tFAIL_OUTPUT\t.*\tidentical (data9); expected filename wrong_name$' \
+  "$test_dir"/typo/*/summary.tsv
+
+# Even if a staged executable itself matches the reference perfectly, it is
+# not an output. Exclude it both by explicit name and during fallback.
+if "${qualify[@]}" --skip-build --executable archive9 --output archive9 \
+    --expected-size "$(stat -c %s "$test_dir/Entries/Fork/archive9")" \
+    --time-limit-seconds 30 --disk-limit-bytes 104857600 --disk-poll-seconds 1 \
+    --results "$test_dir/input-only" "$test_dir/Entries/Fork" "$test_dir/Entries/Fork/archive9"; then exit 1; fi
+grep -q $'^Fork\tFAIL_OUTPUT\t.*\tnot checked (no_eligible_output)$' \
+  "$test_dir"/input-only/*/summary.tsv
 
 set +e
-"$project_dir/qualify-archive.sh" \
+"${qualify[@]}" \
   --skip-build \
   --executable archive9 \
   --output data9 \
@@ -228,9 +251,10 @@ set -e
 (( bad_exit != 0 ))
 bad_summary="$(find "$test_dir/bad-results" -name summary.tsv -type f -print -quit)"
 grep -q $'^Bad\tFAIL_MISMATCH\t' "$bad_summary"
+grep -q 'different (data9: content_mismatch)' "$bad_summary"
 
 set +e
-"$project_dir/qualify-archive.sh" \
+"${qualify[@]}" \
   --skip-build \
   --runtime-exec-policy strict \
   --executable archive9 \
@@ -252,7 +276,7 @@ nested_stderr="$(find "$test_dir/nested-results" -name stderr.log -type f -print
 grep -q 'rejected an undeclared additional executable invocation' "$nested_stderr"
 
 set +e
-"$project_dir/qualify-archive.sh" \
+"${qualify[@]}" \
   --skip-build \
   --executable archive9 \
   --output data9 \
@@ -293,7 +317,7 @@ process_tree_peak="$(find "$test_dir/process-tree-results" \
 grep -Eq '^[1-9][0-9]*$' "$process_tree_peak"
 
 set +e
-"$project_dir/qualify-archive.sh" \
+"${qualify[@]}" \
   --skip-build \
   --executable archive9 \
   --output data9 \
@@ -315,7 +339,7 @@ memory_peak="$(find "$test_dir/memory-results" -name peak_rss_bytes -type f -pri
 (( $(<"$memory_peak") > 8388608 ))
 
 set +e
-"$project_dir/qualify-archive.sh" \
+"${qualify[@]}" \
   --skip-build \
   --executable archive9 \
   --output data9 \
@@ -333,6 +357,9 @@ set -e
 aggregate_memory_summary="$(find "$test_dir/aggregate-memory-results" \
   -name summary.tsv -type f -print -quit)"
 grep -q $'^AggregateMemory\tFAIL_MEMORY\t' "$aggregate_memory_summary"
+grep -q 'identical (data9)' "$aggregate_memory_summary"
+grep -qx 0 "$test_dir"/aggregate-memory-results/*/AggregateMemory/executable_exit_code
+grep -q 'reason=rss_limit_exceeded' "$test_dir"/aggregate-memory-results/*/AggregateMemory/container.log
 aggregate_memory_peak="$(find "$test_dir/aggregate-memory-results" \
   -name process_tree_peak_rss_bytes -type f -print -quit)"
 (( $(<"$aggregate_memory_peak") > 10485760 ))
@@ -340,12 +367,21 @@ aggregate_memory_flag="$(find "$test_dir/aggregate-memory-results" \
   -name process_tree_memory_exceeded -type f -print -quit)"
 grep -qx yes "$aggregate_memory_flag"
 
+# A disk-rule breach on a filesystem with room to finish is a verdict, not
+# a stop request. Use a trivially small allowance, never fill the host.
+if "${qualify[@]}" --skip-build --executable archive9 --entry CpuLimit \
+    --expected-size "$fixture_size" --time-limit-seconds 30 --disk-limit-bytes 1 \
+    --disk-poll-seconds 1 --results "$test_dir/disk" "$test_dir/Entries" "$test_dir/enwik9"; then exit 1; fi
+grep -q $'^CpuLimit\tFAIL_DISK\t.*\tidentical (data9)$' "$test_dir"/disk/*/summary.tsv
+grep -qx 0 "$test_dir"/disk/*/CpuLimit/executable_exit_code
+grep -q 'reason=disk_limit_exceeded' "$test_dir"/disk/*/CpuLimit/container.log
+
 set +e
 timeout --signal=TERM --kill-after=5 30 \
-  "$project_dir/qualify-archive.sh" \
+  "${qualify[@]}" \
   --skip-build \
   --executable archive9 \
-  --output data9 \
+  --output wrong_name \
   --entry CpuLimit \
   --expected-size "$fixture_size" \
   --time-limit-seconds 1 \
@@ -360,6 +396,7 @@ set -e
 (( slow_exit != 0 ))
 slow_summary="$(find "$test_dir/slow-results" -name summary.tsv -type f -print -quit)"
 grep -q $'^CpuLimit\tFAIL_TIME\t' "$slow_summary"
+grep -q $'\tidentical (data9); expected filename wrong_name$' "$slow_summary"
 slow_time_flag="$(find "$test_dir/slow-results" \
   -name time_limit_exceeded -type f -print -quit)"
 slow_exit_code="$(find "$test_dir/slow-results" \

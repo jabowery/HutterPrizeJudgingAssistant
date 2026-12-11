@@ -3,9 +3,9 @@ set -Eeuo pipefail
 
 export LC_ALL=C
 
-readonly report_dir=/work/report
 readonly run_dir=/work/run
 readonly reference=/reference/enwik9
+readonly contestant_uid=65532
 
 result() {
   printf 'verification=%s\n' "$1"
@@ -14,43 +14,51 @@ result() {
 }
 
 if [[ ! -f "$reference" || -L "$reference" ]]; then
-  result fail invalid_reference 2
-fi
-
-if [[ ! -r "$report_dir/output_name" ]]; then
-  result fail no_reported_output 1
-fi
-
-IFS= read -r output_name < "$report_dir/output_name"
-if [[ ! "$output_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  result fail unsafe_output_name 1
-fi
-
-readonly output="$run_dir/$output_name"
-if [[ ! -f "$output" || -L "$output" ]]; then
-  result fail invalid_output 1
+  result not_checked invalid_reference 2
 fi
 
 reference_bytes="$(stat --format='%s' -- "$reference")"
+printf 'reference_bytes=%s\n' "$reference_bytes"
+output_name="${EXPECTED_OUTPUT:-}"
+if [[ -n "$output_name" && ! "$output_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  result not_checked unsafe_output_name 2
+fi
+# The runtime has stopped. Staged inputs (and hard links to them) are
+# root-owned. Only consider regular files produced by the contestant UID.
+if [[ -n "$output_name" && ! -L "$run_dir/$output_name" && -f "$run_dir/$output_name" ]] &&
+    [[ "$(stat -c %u -- "$run_dir/$output_name")" == "$contestant_uid" ]]; then
+  selection=named
+else
+  # Do not recurse or follow symlinks. Plain basenames are safe to record;
+  # retain at most two names, enough to distinguish ambiguity from absence.
+  candidates="$(find -P "$run_dir" -mindepth 1 -maxdepth 1 -regextype posix-extended \
+    -type f -uid "$contestant_uid" -size "${reference_bytes}c" \
+    -regex '.*/[A-Za-z0-9._-]+' -printf '%f\n' | awk 'NR <= 2')"
+  [[ -n "$candidates" ]] || result not_checked no_eligible_output 1
+  [[ "$candidates" != *$'\n'* ]] || result not_checked ambiguous_outputs 1
+  output_name="$candidates"
+  selection=discovered
+fi
+readonly output="$run_dir/$output_name"
+printf 'output_name=%s\noutput_selection=%s\n' "$output_name" "$selection"
 output_bytes="$(stat --format='%s' -- "$output")"
+printf 'output_bytes=%s\n' "$output_bytes"
+# Size alone proves inequality. Do not hash an arbitrarily large sparse file.
+[[ "$reference_bytes" == "$output_bytes" ]] || result fail size_mismatch 1
 reference_sha256="$(sha256sum -- "$reference" | awk '{print $1}')"
 output_sha256="$(sha256sum -- "$output" | awk '{print $1}')"
 reference_md5="$(md5sum -- "$reference" | awk '{print $1}')"
 output_md5="$(md5sum -- "$output" | awk '{print $1}')"
 
-printf 'reference_bytes=%s\n' "$reference_bytes"
-printf 'output_bytes=%s\n' "$output_bytes"
 printf 'reference_sha256=%s\n' "$reference_sha256"
 printf 'output_sha256=%s\n' "$output_sha256"
 printf 'reference_md5=%s\n' "$reference_md5"
 printf 'output_md5=%s\n' "$output_md5"
 
-if [[ "$reference_bytes" != "$output_bytes" ]]; then
-  result fail size_mismatch 1
+if cmp --silent -- "$reference" "$output"; then
+  result pass identical 0
+else
+  rc=$?
+  (( rc != 1 )) || result fail content_mismatch 1
+  result not_checked comparison_error 2
 fi
-
-if ! cmp --silent -- "$reference" "$output"; then
-  result fail content_mismatch 1
-fi
-
-result pass identical 0

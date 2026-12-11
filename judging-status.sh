@@ -270,6 +270,7 @@ local_snapshot() {
       fi
       emit_env "$phase-configuration" "$worker_dir/preflight.env"
       emit_env "$phase-verification" "$worker_dir/verification.env"
+      emit_env "$phase-attention" "$(latest_file "$run_dir" operator-attention.env)"
       best_sample=0; live_file=""
       for pointer in "$selected/live-status/$phase.path" "$selected"/adaptive-control/*status.path; do
         case "$phase:$pointer" in
@@ -408,6 +409,8 @@ local_snapshot() {
         source=s==1?"submitted-decompression":"generated-decompression"
         if(data[source "-verification","verification"]=="") continue
         print "\n" source " output verification:"
+        name=data[source "-verification","output_name"]
+        if(name!="") print "  Compared file: " name
         print "  Output size: " bytes(data[source "-verification","output_bytes"])
         sha=data[source "-verification","output_sha256"]
         md5=data[source "-verification","output_md5"]
@@ -416,7 +419,8 @@ local_snapshot() {
         } else digest("Output MD5",md5,32)
         digest("Output SHA-256",sha,64)
         if(data[source "-verification","verification"]=="pass" && data[source "-verification","reason"]=="identical") print "  Byte-for-byte comparison: identical to reference"
-        else print "  Byte-for-byte verification: not passed"
+        else if(data[source "-verification","reason"]=="content_mismatch" || data[source "-verification","reason"]=="size_mismatch") print "  Output differs from reference: " data[source "-verification","reason"]
+        else print "  Comparison not completed: " data[source "-verification","reason"]
       }
     }
     /^@/ {section=substr($0,2); next}
@@ -435,6 +439,7 @@ local_snapshot() {
       critical_report()
       if(data["attention","reason"]!="") print "OPERATOR ATTENTION: " data["attention","phase"] " — " data["attention","reason"]
       for(i=7;i<=9;i++) {
+        if(data[stages[i] "-attention","reason"]!="") print "OPERATOR ATTENTION: " stages[i] " — " data[stages[i] "-attention","reason"]
         if(data[stages[i],"status"]!="") continue
         s=stages[i] "-live"; if(data[s,"sample_epoch"]=="") continue
         print "\n" stages[i] " (last sample age " hms(now-data[s,"sample_epoch"]) "):"

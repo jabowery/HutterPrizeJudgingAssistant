@@ -12,7 +12,7 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[1]
-IMAGE = "hutter-prize-judging:ubuntu-24.04"
+IMAGE = os.environ.get("HPJA_TEST_IMAGE", "hutter-prize-judging:ubuntu-24.04")
 NOTICE = "press Ctrl-C to terminate it."
 
 
@@ -41,13 +41,13 @@ class RuntimeEvidence(unittest.TestCase):
                 "#!/bin/sh\nprintf 'entrant stdout\\n'\nprintf 'entrant stderr\\n' >&2\n"
                 '[ ! -r /work/report/.transcript ] || exit 42\n'
                 + (f"printf 'x\\n' > {out}\n" if action == "complete"
-                   else f"while [ ! -f finish ]; do :; done\nprintf 'x\\n' > {out}\n" if action == "late"
+                   else f"while [ ! -f finish ]; do :; done\nprintf 'x\\n' > {out}\n" if action in ("late", "hup", "pause")
                    else "while :; do :; done\n")
             )
             exe.chmod(0o755)
             args = ["--work-root", work, "--results", results,
                     "--expected-size", "2", "--disk-limit-bytes", "10000000",
-                    "--disk-poll-seconds", "1", "--time-limit-seconds",
+                    "--image", IMAGE, "--disk-poll-seconds", "1", "--time-limit-seconds",
                     "15" if action == "complete" else "1"]
             if phase == "compression":
                 cmd = [REPO / "compress-entry.sh", *args, entry, exe, reference]
@@ -74,7 +74,25 @@ class RuntimeEvidence(unittest.TestCase):
                     self.assertIn(NOTICE, (directory / "container.log").read_text())
                     self.assertFalse((directory / "container-exit-code").exists())
                     cid = (directory / "container-id").read_text().strip()
-                    if action == "late":
+                    if action in ("late", "hup", "pause"):
+                        if action == "pause":
+                            # Simulate a trusted supervisor request, never fill the host disk.
+                            subprocess.run(["docker", "exec", cid, "/bin/sh", "-ec",
+                                            "echo pause > /work/report/storage-guard"], check=True)
+                            deadline = time.monotonic() + 10
+                            while "reason=work_filesystem_at_risk" not in console.read_text():
+                                self.assertIsNone(proc.poll())
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(.1)
+                            self.assertEqual(subprocess.check_output(
+                                ["docker", "inspect", "--format", "{{.State.Status}}", cid],
+                                text=True).strip(), "paused")
+                            subprocess.run(["docker", "unpause", cid], check=True)
+                        if action == "hup":
+                            proc.send_signal(signal.SIGHUP)
+                            self.assertEqual(subprocess.check_output(
+                                ["docker", "inspect", "--format", "{{.State.Running}}", cid],
+                                text=True).strip(), "true")
                         next(work.glob("hutter-compress-*/run")).joinpath("finish").touch()
                     elif action == "remove":
                         subprocess.run(["docker", "rm", "-f", cid], check=True)
@@ -86,7 +104,7 @@ class RuntimeEvidence(unittest.TestCase):
                     rc = proc.wait(timeout=20)
                     self.assertNotEqual(rc, 0)
                     self.assertEqual((directory / "container.log").read_text().count(NOTICE), 1)
-                    if action == "late":
+                    if action in ("late", "hup", "pause"):
                         self.assertIn("status=FAIL_TIME\n", (directory / "compression.env").read_text())
                         self.assertEqual((directory / "archive9").read_bytes(), reference.read_bytes())
                         self.assertEqual((directory / "container-exit-code").read_text(), "0\n")
@@ -139,7 +157,7 @@ class RuntimeEvidence(unittest.TestCase):
 
     def test_evidence(self):
         for phase, action in [("decompression", "int"), ("compression", "term"),
-                              ("decompression", "hup"), ("compression", "kill"),
+                              ("compression", "hup"), ("compression", "pause"), ("compression", "kill"),
                               ("decompression", "remove"), ("compression", "late"), ("compression", "complete"),
                               ("decompression", "complete")]:
             with self.subTest(phase=phase, action=action):

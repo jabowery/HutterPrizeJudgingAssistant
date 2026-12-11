@@ -38,6 +38,13 @@ hp_qualification_os_image_tag() {
   printf 'hutter-prize-judging:%s\n' "$1"
 }
 
+hp_require_notification_runtime() {
+  [[ "$(docker image inspect --format '{{index .Config.Labels "org.hutterprize.runtime-decisions"}}' "$1")" == notice-v1 ]] || {
+    echo "error: image $1 predates operator-controlled runtime decisions; rebuild it before starting" >&2
+    return 2
+  }
+}
+
 hp_qualification_os_build() {
   local qualification_os="$1" image="$2" context="$3"
   local qualification_os_image

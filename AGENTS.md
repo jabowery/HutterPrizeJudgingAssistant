@@ -10,6 +10,11 @@ handoffs throughout the workflow. Docker containers share the Docker daemon
 host's kernel, so describe these controls as reducing rather than eliminating
 container-escape risk.
 
+Do not cancel or restart a running judging phase because of a projection,
+formal resource failure, lost observer, or sibling failure. Record the
+condition and notify the human operator, who decides whether to stop it.
+Keep containment and host-storage protection independent of prize verdicts.
+
 Do not require or provision a virtual machine, microVM, hypervisor, guest
 kernel, or userspace kernel compatibility layer as a way to secure the host.
 The underlying host environment may supply virtualization or may run Docker

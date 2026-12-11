@@ -1,5 +1,61 @@
 #!/usr/bin/env bash
 
+# Notices originate in the trusted supervisor, never in entrant stdout/stderr.
+# Persist them in the same transcript tailed by the terminal and cloud watchdog.
+hp_runtime_notice() {
+  local reason=$1 message=$2
+  [[ -n "${runtime_phase:-}" ]] || return 0
+  [[ ! -e "$report_dir/notice-$reason" ]] || return 0
+  printf 'OPERATOR_ATTENTION: phase=%s reason=%s; %s\n' "$runtime_phase" "$reason" "$message" >&2
+  printf '%s\n' "$message" > "$report_dir/notice-$reason"
+  printf 'phase=%s\nreason=%s\n' "$runtime_phase" "$reason" > "$report_dir/.operator-attention"
+  mv -fT -- "$report_dir/.operator-attention" "$report_dir/operator-attention.env"
+}
+
+hp_projection_notice() {
+  local state=within
+  if [[ $1 == no ]]; then state=projection_unavailable
+  elif [[ $2 == yes ]]; then state=projection_exceeds_allowance; fi
+  if [[ $state != within && $state == "${hp_previous_projection:-}" ]]; then
+    hp_runtime_notice "$state" "two consecutive progress samples; execution continues unless stopped by the operator."
+  fi
+  hp_previous_projection=$state
+}
+
+hp_check_resource_notices() {
+  # A host safety guard, not another scoring parameter: compare free space
+  # with the largest observed allocation increase over one sampling interval.
+  if [[ ${1:-running} == running ]]; then
+    local growth=$((current_disk_bytes - ${hp_last_disk_usage:-0}))
+    hp_last_disk_usage=$current_disk_bytes
+    if (( growth > ${hp_peak_disk_growth:-0} )); then hp_peak_disk_growth=$growth; fi
+  fi
+  if [[ $(<"$report_dir/process_tree_memory_exceeded") == yes ]]; then
+    if [[ "$resource_violation" != disk && "$resource_violation" != memory ]]; then
+      resource_violation=memory
+      write_report_value resource_violation memory
+    fi
+    hp_runtime_notice rss_limit_exceeded "formal RSS allowance exceeded; execution continues."
+  fi
+  if (( peak_disk_bytes > disk_limit_bytes )); then
+    if [[ "$resource_violation" != disk ]]; then
+      resource_violation=disk
+      write_report_value resource_violation disk
+    fi
+    hp_runtime_notice disk_limit_exceeded "formal allocated storage allowance exceeded; execution continues."
+    # On a bind mount the formal disk allowance is not a filesystem quota.
+    # Ask the host to freeze (never kill) a still-growing over-limit run
+    # if another observed burst of writes could exhaust the filesystem.
+    local free_bytes
+    if [[ ${1:-running} == running && ! -s "$report_dir/storage-guard" ]]; then
+      free_bytes="$(df -B1 --output=avail /work | awk 'NR==2 {print $1}')" || free_bytes=
+      if [[ ! "$free_bytes" =~ ^[0-9]+$ ]] || (( free_bytes <= ${hp_peak_disk_growth:-0} )); then
+        printf 'pause\n' > "$report_dir/storage-guard"
+      fi
+    fi
+  fi
+}
+
 hp_runtime_policy_validate() {
   case "$1" in
     strict|process-tree) ;;
@@ -209,7 +265,10 @@ hp_emit_runtime_status() {
   else
     hp_rr_cgroup_cpu_current_usec=unavailable
   fi
-  if [[ -f "$hp_rr_output_path" && ! -L "$hp_rr_output_path" ]]; then
+  if [[ -z "$hp_rr_output_path" ]]; then
+    hp_rr_output_bytes=unavailable
+    hp_rr_output_state=undetermined
+  elif [[ -f "$hp_rr_output_path" && ! -L "$hp_rr_output_path" ]]; then
     hp_rr_output_bytes="$(stat --format='%s' -- "$hp_rr_output_path")"
     hp_rr_output_state="$(basename -- "$hp_rr_output_path")=$hp_rr_output_bytes bytes"
   else
@@ -281,6 +340,7 @@ hp_emit_runtime_status() {
     fi
   fi
 
+  hp_projection_notice "$hp_rr_projection_available" "$hp_rr_projection_overflow"
   if [[ -n "$hp_rr_status_file" ]]; then
     hp_rr_status_temporary="${hp_rr_status_file}.tmp.$$"
     {

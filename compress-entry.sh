@@ -31,6 +31,8 @@ expected_size=1000000000
 expected_output_size=unavailable
 active_container=""
 active_work_dir=""
+retain_work=false
+export_tmp=""
 cold_cache=false
 cold_cache_helper=""
 container_id_file=""
@@ -96,7 +98,11 @@ cleanup() {
   fi
   hp_evidence_close || return 1
   [[ -z "$container_id_file" ]] || rm -f -- "$container_id_file"
-  if [[ -n "$active_work_dir" && -d "$active_work_dir" ]]; then
+  if [[ -n "$export_tmp" ]]; then rm -f -- "$export_tmp"; fi
+  if [[ "$retain_work" == true ]]; then
+    echo "Archive export incomplete; work retained at $active_work_dir" >&2
+    printf '%s\n' "$active_work_dir" > "$result_dir/work-directory"
+  elif [[ -n "$active_work_dir" && -d "$active_work_dir" ]]; then
     docker run --rm --network none \
       --mount "type=bind,source=$active_work_dir,target=/work" \
       "$image" /usr/local/bin/clean-work >/dev/null 2>&1 || true
@@ -110,7 +116,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'hp_worker_signal=INT; exit 130' INT
 trap 'hp_worker_signal=TERM; exit 143' TERM
-trap 'hp_worker_signal=HUP; exit 129' HUP
+trap '' HUP
 
 declare -a positional=()
 while (( $# > 0 )); do
@@ -191,6 +197,7 @@ image="${image:-$(hp_qualification_os_image_tag "$HP_QUALIFICATION_OS")}" \
   || die "could not derive qualification image tag"
 hp_qualification_os_verify_image "$image" "$HP_QUALIFICATION_OS" \
   || die "Docker image does not match entry QUALIFICATION_OS"
+hp_require_notification_runtime "$image" || exit 2
 hp_arguments_validate "$entry_dir/$HP_COMPRESSOR_ARGUMENTS" \
   COMPRESSOR_ARGUMENTS || exit 2
 [[ -f "$compressor_path" && ! -L "$compressor_path" ]] || die "invalid compressor"
@@ -313,8 +320,9 @@ hp_evidence_wait || die "could not collect Docker completion evidence: $result_d
 
 container_exit="$(read_report "$result_dir/container-exit-code")"
 oom_killed="$(docker inspect "$active_container" --format '{{.State.OOMKilled}}')"
-resource_violation="$(read_report "$result_dir/report/resource_violation")"
-archive_status="$(read_report "$result_dir/report/output_status")"
+hp_evidence_close || die "worker report handoff failed"
+resource_violation="$(read_report "$result_dir/resource_violation")"
+archive_status="$(read_report "$result_dir/output_status")"
 if [[ "$oom_killed" == true ]]; then
   status=FAIL_MEMORY
 elif [[ "$resource_violation" == disk ]]; then
@@ -335,19 +343,32 @@ archive_retained=no
 # A completed archive from a late run is not score-eligible, but retaining it
 # is the reason a timed-out execution is permitted to continue.  It lets the
 # operator inspect the eventual artifact without paying to repeat the run.
-if [[ "$archive_status" == found \
-    && ( "$status" == PASS || "$status" == FAIL_TIME ) ]]; then
+if [[ "$archive_status" == found && "$container_exit" == 0 \
+    && ( "$status" == PASS || "$status" == FAIL_TIME || "$status" == FAIL_DISK || "$status" == FAIL_MEMORY ) ]]; then
   if [[ -z "$output_path" ]]; then
     output_path="$result_dir/$HP_ARCHIVE"
   fi
-  mkdir -p -- "$(dirname -- "$output_path")"
-  docker cp "$active_container:/work/run/$HP_ARCHIVE" "$output_path"
-  chmod 0555 "$output_path"
+  retain_work=true
+  export_dir="$(dirname -- "$output_path")"
+  mkdir -p -- "$export_dir"
+  export_bytes="$(read_report "$result_dir/output.bytes")"
+  export_free="$(df -B1 --output=avail "$export_dir" | awk 'NR==2 {print $1}')"
+  [[ "$export_bytes" =~ ^[0-9]+$ && "$export_free" =~ ^[0-9]+$ ]] && (( export_bytes < export_free )) \
+    || die "not enough free space to copy the completed archive"
+  export_tmp="$(mktemp -- "$export_dir/.hpja-archive.XXXXXXXX")"
+  # Stopped containers need not expose their bind mounts to docker cp.
+  docker run --rm --network none --read-only --cap-drop ALL --cap-add DAC_READ_SEARCH \
+    --security-opt no-new-privileges=true --mount "type=bind,source=$active_work_dir,target=/work,readonly" \
+    "$image" /bin/sh -ec 'test ! -L "$1" && test -f "$1" && cat -- "$1"' sh "/work/run/$HP_ARCHIVE" > "$export_tmp"
+  [[ "$(sha256sum -- "$export_tmp" | awk '{print $1}')" == "$(read_report "$result_dir/output.sha256")" ]] \
+    || die "exported archive checksum does not match the completed archive"
+  chmod 0555 "$export_tmp"
+  mv -fT -- "$export_tmp" "$output_path"
+  export_tmp=""
+  retain_work=false
   output_path="$(realpath -- "$output_path")"
   archive_retained=yes
 fi
-hp_evidence_close || die "worker report handoff failed"
-
 {
   echo "entry=$entry_name"
   echo "status=$status"
