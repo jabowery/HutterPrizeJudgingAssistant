@@ -29,6 +29,7 @@ record_size=110793128
 expected_size=1000000000
 cold_cache=false
 source_only=false
+compression_first=false
 compression_only=false
 supplied_compressor=false
 loose_runtime=false
@@ -78,6 +79,8 @@ Options:
   --runtime-exec-policy P    process-tree (default) or strict diagnostic mode
   --jobs N                   Parallel worker slots when RAM permits (1 or 2; default: 2)
   --serial                   Run one worker at a time
+  --compression-first        Rebuild and compress, report submitted vs generated SHA-256,
+                             then qualify the generated archive even on a mismatch
   --cold-cache               Enable cache control for a diagnostic run
   --source-only              Build, compress, and qualify only the generated archive
   --compression-only         Build and compress only; no decompression or qualification
@@ -142,7 +145,7 @@ require_materialized_assets() {
   if [[ "$supplied_compressor" == true ]]; then assets+=("$submission_entry_dir/$HP_COMPRESSOR"); fi
   if [[ "$source_only" != true ]]; then
     assets+=("$submission_entry_dir/$HP_ARCHIVE")
-    if [[ "$HP_ENTRY_FORMAT" == separate-decompressor ]]; then
+    if [[ "$qualify_submitted" == true && "$HP_ENTRY_FORMAT" == separate-decompressor ]]; then
       assets+=("$submission_entry_dir/$HP_DECOMPRESSOR")
     fi
   fi
@@ -314,6 +317,7 @@ while (( $# > 0 )); do
     --runtime-exec-policy) (( $# >= 2 )) || usage_error "$1 requires a value"; runtime_exec_policy="$2"; shift 2 ;;
     --jobs) (( $# >= 2 )) || usage_error "$1 requires a value"; job_slots="$2"; job_slots_explicit=true; shift 2 ;;
     --serial) job_slots=1; job_slots_explicit=true; shift ;;
+    --compression-first) compression_first=true; shift ;;
     --cold-cache) cold_cache=true; shift ;;
     --source-only) source_only=true; shift ;;
     --compression-only) compression_only=true; shift ;;
@@ -343,16 +347,22 @@ if [[ "$expected_size" == 1000000000 ]]; then
   cold_cache=true
 fi
 evaluation_scope=full_submission
-if [[ "$compression_only" == true ]]; then
+if [[ "$compression_first" == true ]]; then
+  [[ "$source_only" != true && "$compression_only" != true ]] \
+    || usage_error "--compression-first cannot be combined with --source-only, --compression-only or --supplied-compressor"
+  evaluation_scope=compression_first
+elif [[ "$compression_only" == true ]]; then
   source_only=true
   evaluation_scope=compression_only
   if [[ "$supplied_compressor" == true ]]; then evaluation_scope=supplied_compressor; fi
 elif [[ "$source_only" == true ]]; then
   evaluation_scope=source_only
 fi
-if [[ "$source_only" == true ]]; then
+qualify_submitted=true
+if [[ "$source_only" == true || "$compression_first" == true ]]; then
+  qualify_submitted=false
   if [[ "$job_slots_explicit" == true && "$job_slots" != 1 ]]; then
-    usage_error "source-only/compression-only execution has no submitted qualification to run in parallel; omit --jobs 2"
+    usage_error "this mode has no submitted qualification to run in parallel; omit --jobs 2"
   fi
   job_slots=1
 fi
@@ -421,7 +431,7 @@ if [[ "$source_only" != true ]]; then
       && ! -L "$submission_entry_dir/$HP_ARCHIVE" ]] \
     || die "entry is missing declared ARCHIVE $HP_ARCHIVE"
 fi
-if [[ "$source_only" != true \
+if [[ "$qualify_submitted" == true \
     && "$HP_ENTRY_FORMAT" == separate-decompressor ]]; then
   [[ -f "$submission_entry_dir/$HP_DECOMPRESSOR" \
       && ! -L "$submission_entry_dir/$HP_DECOMPRESSOR" ]] \
@@ -501,7 +511,7 @@ if [[ "$loose_runtime" != true ]]; then
   prepared_entry="$active_stage_root/$entry_name"
   prepare_options=()
   hp_judging_state_write submission_package
-  if [[ "$source_only" == true ]]; then
+  if [[ "$qualify_submitted" != true ]]; then
     prepare_options+=(--source-only)
   fi
   if ! "$script_dir/prepare-entry.sh" \
@@ -569,10 +579,19 @@ if [[ "$supplied_compressor" == true ]]; then
 fi
 
 mkdir -p -- "$run_results/execution/submitted" "$run_results/execution/rebuilt"
+submitted_archive="$submission_entry_dir/$HP_ARCHIVE"
 submitted_qualification=skipped_source_only
-if [[ "$source_only" == true ]]; then
+if [[ "$qualify_submitted" != true ]]; then
   execution_mode=serial
-  if [[ "$compression_only" == true ]]; then
+  if [[ "$compression_first" == true ]]; then
+    submitted_qualification=skipped_compression_first
+    # Snapshot the actual submitted bytes before starting a potentially multi-day run.
+    submitted_archive="$run_results/execution/submitted/$HP_ARCHIVE"
+    cp -P --reflink=auto -- "$submission_entry_dir/$HP_ARCHIVE" "$submitted_archive" \
+      && [[ -f "$submitted_archive" && ! -L "$submitted_archive" ]] \
+      && chmod 0444 -- "$submitted_archive" || stage_fail submitted_archive "could not snapshot submitted archive"
+    echo "[$entry_name] compression first: comparing against the submitted archive without executing it" >&2
+  elif [[ "$compression_only" == true ]]; then
     submitted_qualification=skipped_compression_only
     echo "[$entry_name] compression-only diagnostic: both decompression stages skipped; this is not a full qualification" >&2
   else
@@ -662,7 +681,7 @@ generated_archive="$run_results/generated/$HP_ARCHIVE"
 compression_projection_options=()
 if [[ "$source_only" != true ]]; then
   compression_projection_options=(
-    --expected-output-size "$(stat --format='%s' "$submission_entry_dir/$HP_ARCHIVE")"
+    --expected-output-size "$(stat --format='%s' "$submitted_archive")"
   )
 fi
 compression_command=("$script_dir/compress-entry.sh" \
@@ -677,9 +696,10 @@ compression_complete=false
 adaptive_restart_serial=false
 qualification_projection=not_observed
 compression_projection=not_observed
+compression_resource_failure=false
 
 if [[ "$source_only" == true || "$job_slots" == 1 ]]; then
-  if [[ "$source_only" != true ]]; then
+  if [[ "$qualify_submitted" == true ]]; then
     hp_judging_state_write submitted_decompression
     echo "[$entry_name] validating submitted decompression in serial mode" >&2
     if ! run_serial_worker qualification_pid "${qualification_command[@]}"; then
@@ -692,7 +712,18 @@ if [[ "$source_only" == true || "$job_slots" == 1 ]]; then
   compression_container_file="$run_results/compression-container-id"
   if ! run_serial_worker compression_pid "${compression_command[@]}" \
       --container-id-file "$compression_container_file"; then
-    stage_fail compression "rebuilt compressor failed"
+    # Only continue with a completed archive explicitly retained by the worker,
+    # never with a partial output from an interrupted or failed execution.
+    reports=("$run_results"/compression/*/compression-*/compression.env)
+    if [[ "$compression_first" == true && ${#reports[@]} == 1 && -f "${reports[0]}" \
+        && -f "$generated_archive" && ! -L "$generated_archive" ]] \
+        && grep -qx 'archive_retained=yes' "${reports[0]}" \
+        && grep -Eqx 'status=FAIL_(TIME|DISK|MEMORY)' "${reports[0]}"; then
+      compression_resource_failure=true
+      echo "[$entry_name] compression exceeded a limit; comparing and decompressing its completed archive. The run still fails qualification." >&2
+    else
+      stage_fail compression "rebuilt compressor failed"
+    fi
   fi
   compression_complete=true
 else
@@ -748,20 +779,18 @@ fi
 
 generated_sha256="$(sha256sum "$generated_archive" | awk '{print $1}')"
 hp_judging_state_write generated_validation
-submitted_archive=""
 submitted_archive_bytes=not_provided
 submitted_sha256=not_provided
 submitted_md5=not_provided
 archives_identical=not_evaluated
 rebuilt_decompressor_identical=not_evaluated
 if [[ "$source_only" != true ]]; then
-  submitted_archive="$submission_entry_dir/$HP_ARCHIVE"
   submitted_archive_bytes="$(stat --format='%s' "$submitted_archive")"
   submitted_sha256="$(sha256sum "$submitted_archive" | awk '{print $1}')"
   submitted_md5="$(md5sum -- "$submitted_archive" | awk '{print $1}')"
-  rebuilt_decompressor_identical=not_applicable
+  if [[ "$HP_ENTRY_FORMAT" != separate-decompressor ]]; then rebuilt_decompressor_identical=not_applicable; fi
 fi
-if [[ "$source_only" != true \
+if [[ "$qualify_submitted" == true \
     && "$HP_ENTRY_FORMAT" == separate-decompressor ]]; then
   if cmp --silent -- "$submission_entry_dir/$HP_DECOMPRESSOR" "$decompressor_path"; then
     rebuilt_decompressor_identical=yes
@@ -776,10 +805,18 @@ if [[ "$source_only" != true ]]; then
     archives_identical=no
   fi
 fi
+if [[ "$compression_first" == true ]]; then
+  comparison=MISMATCH
+  if [[ "$submitted_sha256" == "$generated_sha256" ]]; then comparison=MATCH; fi
+  printf 'submitted_archive_sha256=%s\ngenerated_archive_sha256=%s\narchive_sha256_comparison=%s\n' \
+    "$submitted_sha256" "$generated_sha256" "$comparison" > "$run_results/checksum.env"
+  printf '[%s] Archive SHA-256: %s\n  submitted: %s\n  generated: %s\n' \
+    "$entry_name" "$comparison" "$submitted_sha256" "$generated_sha256" >&2
+fi
 if [[ "$compression_only" == true ]]; then
   second_decompression=skipped_compression_only
   echo "[$entry_name] compression complete; generated-archive decompression skipped by --compression-only" >&2
-elif [[ "$source_only" != true && "$archives_identical" == yes \
+elif [[ "$qualify_submitted" == true && "$archives_identical" == yes \
     && "$rebuilt_decompressor_identical" != no ]]; then
   second_decompression=skipped_identical
   echo "[$entry_name] generated archive is byte-identical; second decompression skipped" >&2
@@ -823,6 +860,9 @@ else
   fi
   second_decompression=pass
 fi
+if [[ "$compression_resource_failure" == true ]]; then
+  stage_fail compression "generated archive decompressed successfully, but compression exceeded a resource limit"
+fi
 
 hp_judging_state_write scoring
 compressor_bytes="$(stat --format='%s' "$compressor_path")"
@@ -851,6 +891,8 @@ else
 fi
 if [[ "$compression_only" == true ]]; then
   technical_verdict=COMPRESSION_ONLY_PASS
+elif [[ "$compression_first" == true ]]; then
+  technical_verdict=COMPRESSION_FIRST_PASS
 elif [[ "$source_only" == true ]]; then
   technical_verdict=SOURCE_ONLY_PASS
   evaluation_scope=source_only
@@ -920,6 +962,8 @@ fi
   if [[ "$compression_only" == true ]]; then
     echo "Compression-only diagnostic: PASS (not a full qualification)"
     echo "Submitted and generated-archive decompression: skipped by request"
+  elif [[ "$compression_first" == true ]]; then
+    echo "Compression and generated-archive qualification: PASS (submitted archive not executed)"
   elif [[ "$source_only" == true ]]; then
     echo "Source-only diagnostic: PASS"
     echo "Submitted decompression qualification: skipped"

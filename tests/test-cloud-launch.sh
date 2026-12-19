@@ -278,11 +278,33 @@ for entry in "$source_entry" "$full_entry" "$url_entry"; do
   fi
 done
 
+for entry in "$full_entry" "$url_entry"; do
+  plan="$test_root/first-$(basename "$entry")"
+  "$project_dir/launch-cloud-judging.sh" --dry-run --compression-first "$entry" > "$plan"
+  grep -qx 'execution_mode=compression_first' "$plan"
+  grep -qx 'archive_present=yes' "$plan"
+  grep -Fxq "judging_command=./judging_assistance.sh --work-root /var/lib/hutter-prize-work --compression-first ../HutterPrizeSubmissions/$(basename "$entry") ./enwik9" "$plan"
+done
+grep -qx 'archive_transport=local-entry' "$test_root/first-FullSubmission"
+grep -qx 'archive_transport=cloud-download' "$test_root/first-URLSubmission"
+for invalid in missing conflicting; do
+  args=(--compression-first "$source_entry")
+  if [[ "$invalid" == conflicting ]]; then args=(--compression-first --compression-only "$full_entry"); fi
+  # Use the mock CLI, without --dry-run, to prove the rejection happens before any cloud call.
+  if PATH="$fake_bin:$PATH" GCLOUD_TEST_LOG="$test_root/unexpected-cloud-call" \
+      "$project_dir/launch-cloud-judging.sh" "${args[@]}" > "$test_root/$invalid.log" 2>&1; then
+    fail "$invalid compression-first plan was accepted"
+  fi
+  [[ ! -e "$test_root/unexpected-cloud-call" ]] || fail 'invalid plan contacted gcloud'
+done
+grep -q 'requires the submitted archive' "$test_root/missing.log"
+grep -q 'cannot be combined' "$test_root/conflicting.log"
+
 # Verify the actual transport archive, not just the plan: unused archive and
 # separate decompressor bytes must never be uploaded in compression-only mode.
 printf 'unused decoder\n' > "$full_entry/decomp9"
 hp_gcloud_entry_transport_make "$full_entry" "$test_root/compression-entry.tar.gz" \
-  true separate-decompressor archive9 decomp9
+  not-required compression_only separate-decompressor archive9 decomp9
 tar -tzf "$test_root/compression-entry.tar.gz" > "$test_root/compression-members"
 grep -qx 'FullSubmission/source.tar.gz' "$test_root/compression-members" \
   || fail 'source package excluded from compression-only transport'
@@ -292,12 +314,25 @@ if grep -Eq '/(archive9|decomp9)$' "$test_root/compression-members"; then
   fail 'unused submitted artifacts included in compression-only upload'
 fi
 hp_gcloud_entry_transport_make "$full_entry" "$test_root/full-entry.tar.gz" \
-  false separate-decompressor archive9 decomp9
+  local-entry full_submission separate-decompressor archive9 decomp9
 tar -tzf "$test_root/full-entry.tar.gz" > "$test_root/full-members"
 grep -qx 'FullSubmission/archive9' "$test_root/full-members" \
   || fail 'full workflow no longer uploads its submitted archive'
 grep -qx 'FullSubmission/decomp9' "$test_root/full-members" \
   || fail 'full workflow no longer uploads its submitted decompressor'
+for transport in local-entry cloud-download; do
+  hp_gcloud_entry_transport_make "$full_entry" "$test_root/first.tar.gz" \
+    "$transport" compression_first separate-decompressor archive9 decomp9
+  tar -tzf "$test_root/first.tar.gz" > "$test_root/first-members"
+  grep -qx 'FullSubmission/source.tar.gz' "$test_root/first-members"
+  grep -qx 'FullSubmission/entry.env' "$test_root/first-members"
+  if grep -qx 'FullSubmission/decomp9' "$test_root/first-members"; then fail 'unused decoder uploaded'; fi
+  if [[ "$transport" == local-entry ]]; then
+    grep -qx 'FullSubmission/archive9' "$test_root/first-members" || fail 'comparison archive omitted'
+  elif grep -qx 'FullSubmission/archive9' "$test_root/first-members"; then
+    fail 'cloud-download archive also included in upload'
+  fi
+done
 
 grep -q '^readonly enwik9_zip_bytes=322592222$' \
   "$project_dir/cloud/fetch-enwik9.sh" \

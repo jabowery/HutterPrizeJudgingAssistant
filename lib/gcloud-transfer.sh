@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 
-# Package the separately validated entry handoff, omitting unused submitted
-# artifacts for compression-only runs. Names come from the strict manifest
+# Package the separately validated entry handoff, omitting unused artifacts
+# and archives that the VM will download itself. Names come from the strict manifest
 # parser; source packages and manifest data are otherwise transferred unchanged.
 hp_gcloud_entry_transport_make() {
-  local entry="$1" output="$2" compression_only="$3" format="$4"
-  local archive="$5" decompressor="$6" name
-  local -a options=()
+  local entry="$1" output="$2" archive_transport="$3" scope="$4" format="$5"
+  local archive="$6" decompressor="$7" name
+  local -a options=(--no-wildcards)
   name="$(basename -- "$entry")"
-  if [[ "$compression_only" == true ]]; then
-    options+=(--no-wildcards --exclude="$name/$archive")
-    if [[ "$format" == separate-decompressor ]]; then
-      options+=(--exclude="$name/$decompressor")
-    fi
+  if [[ "$archive_transport" != local-entry ]]; then
+    options+=(--exclude="$name/$archive")
+  fi
+  if [[ "$format" == separate-decompressor && ( "$scope" == compression_only || "$scope" == compression_first ) ]]; then
+    options+=(--exclude="$name/$decompressor")
   fi
   tar -C "$(dirname -- "$entry")" -czf "$output" "${options[@]}" -- "$name"
 }

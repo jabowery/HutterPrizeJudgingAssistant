@@ -365,9 +365,10 @@ local_snapshot() {
       print "\nJudging measurements and checksums"
       if(data["final","entry"] ~ /^[A-Za-z0-9._-]+$/) print "Entry: " data["final","entry"]
       verdict=data["final","technical_verdict"]
-      if(verdict=="PASS" || verdict=="SOURCE_ONLY_PASS" || verdict=="COMPRESSION_ONLY_PASS" || verdict=="SUPPLIED_COMPRESSION_PASS" || verdict=="FAIL") print "Technical verdict: " verdict
+      if(verdict=="PASS" || verdict=="SOURCE_ONLY_PASS" || verdict=="COMPRESSION_ONLY_PASS" || verdict=="SUPPLIED_COMPRESSION_PASS" || verdict=="COMPRESSION_FIRST_PASS" || verdict=="FAIL") print "Technical verdict: " verdict
       else print "Technical verdict: not recorded"
       if(data["final","evaluation_scope"]=="compression_only" || data["state","compression_only"]=="true") print "Scope: compression only; decompression not tested; not a full qualification."
+      if(compression_first) print "Scope: compression and generated-archive qualification; the submitted archive was not executed."
       score=field("submitted-decompression","geekbench5_score")
       if(score=="") score=field("compression","geekbench5_score")
       if(score=="") score=data["calibration","geekbench5_score"]
@@ -399,11 +400,14 @@ local_snapshot() {
       if(data["final","second_decompression"]=="skipped_identical") print "\nGenerated-archive decompression: skipped; archive and applicable decompressor were byte-identical to the qualified artifacts."
       if(data["final","second_decompression"]=="skipped_compression_only") print "\nGenerated-archive decompression: skipped by --compression-only (not tested)."
       print "\nArchive checksums:"
+      if(data["checksum","archive_sha256_comparison"] ~ /^(MATCH|MISMATCH)$/) print "  Submitted vs generated SHA-256: " data["checksum","archive_sha256_comparison"]
       for(s=1;s<=2;s++) {
         source=s==1?"submitted":"generated"; md5=data["final",source "_archive_md5"]
         if(md5=="") md5=data["hashes",source "_archive_md5"]
         digest(source " archive MD5",md5,32)
-        digest(source " archive SHA-256",data["final",source "_archive_sha256"]!=""?data["final",source "_archive_sha256"]:(s==1?data["package","archive_sha256"]:data["compression","archive_sha256"]),64)
+        sha=data["final",source "_archive_sha256"]
+        if(sha=="") sha=data["checksum",source "_archive_sha256"]
+        digest(source " archive SHA-256",sha!=""?sha:(s==1?data["package","archive_sha256"]:data["compression","archive_sha256"]),64)
       }
       for(s=1;s<=2;s++) {
         source=s==1?"submitted-decompression":"generated-decompression"
@@ -429,6 +433,7 @@ local_snapshot() {
     index($0,"=") {p=index($0,"="); data[section,substr($0,1,p-1)]=substr($0,p+1)}
     END {
       supplied=(data["state","supplied_compressor"]=="true" || data["final","evaluation_scope"]=="supplied_compressor")
+      compression_first=(data["state","compression_first"]=="true" || data["final","evaluation_scope"]=="compression_first")
       if(report_only=="true") {critical_report(); exit}
       stages[1]="storage-preflight"; stages[2]="host-security"; stages[3]="submission-package";
       stages[4]="calibration"; stages[5]="dependencies"; stages[6]="build";
@@ -478,6 +483,7 @@ local_snapshot() {
         s=stages[i]; status=(i<=6 ? data["stage",s] : data[s,"status"])
         if(s=="build" && supplied) status="SKIPPED (supplied compressor)"
         if(s=="submitted-decompression" && data["state","source_only"]=="true") status="SKIPPED (source-only)"
+        if(s=="submitted-decompression" && compression_first) status="SKIPPED (comparison only)"
         if((s=="submitted-decompression" || s=="generated-decompression") && (data["state","compression_only"]=="true" || data["final","evaluation_scope"]=="compression_only")) status="SKIPPED (compression-only; not tested)"
         if(s=="generated-decompression" && data["final","second_decompression"]=="skipped_identical") status="SKIPPED (byte-identical)"
         failed=data["final","failed_stage"]; gsub(/_/,"-",failed)

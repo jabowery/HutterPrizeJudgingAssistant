@@ -34,6 +34,7 @@ tmux_history_lines=100000
 geekbench_score=""
 dry_run=false
 compression_only=false
+compression_first=false
 reuse_instance=false
 upload_enwik9_path=""
 declare -a requested_zones=()
@@ -56,9 +57,9 @@ Usage: ./launch-cloud-judging.sh [OPTIONS] ENTRY_DIR
 Provision and initialize a disposable Google Compute Engine host, transfer and
 verify the local entry, obtain canonical enwik9, then launch
 judging_assistance.sh inside a detached tmux session with 100000 lines of
-scrollback. If entry.env's declared archive is absent, the launcher
-automatically uses --source-only, so the rebuilt compressor runs first and its
-generated archive is then decompressed.
+scrollback. By default, if entry.env has neither a local archive nor an archive
+URL, the launcher uses --source-only. With --compression-first a submitted
+archive is required; a missing comparison input is an error.
 
 ENTRY_DIR must be outside this repository. The sole exception is the public
 examples/well-formed-entry procedural fixture. The entry is transferred to a
@@ -91,6 +92,8 @@ Remote-run options:
   --tmux-history-lines N     Default: 100000
   --geekbench-score N        Reuse a separately verified score
   --compression-only         Build and compress only; skip both decompression stages
+  --compression-first        Compare submitted and generated archive SHA-256, then
+                             decompress the generated archive on MATCH or MISMATCH
   --upload-enwik9 FILE       Upload a canonical local file instead of downloading
   --dry-run                  Validate local inputs and print the resolved plan
   -h, --help                 Show this help
@@ -156,6 +159,7 @@ write_launch_record() {
     echo "source_only=$source_only"
     echo "evaluation_scope=$execution_scope"
     echo "compression_only=$compression_only"
+    echo "compression_first=$compression_first"
     echo "tmux_session=$tmux_session"
     echo "tmux_socket=$tmux_socket_name"
     echo "tmux_history_lines=$tmux_history_lines"
@@ -207,6 +211,7 @@ while (( $# > 0 )); do
     --tmux-history-lines) (( $# >= 2 )) || usage_error "$1 requires a value"; tmux_history_lines="$2"; shift 2 ;;
     --geekbench-score) (( $# >= 2 )) || usage_error "$1 requires a value"; geekbench_score="$2"; shift 2 ;;
     --compression-only) compression_only=true; shift ;;
+    --compression-first) compression_first=true; shift ;;
     --upload-enwik9) (( $# >= 2 )) || usage_error "$1 requires a value"; upload_enwik9_path="$2"; shift 2 ;;
     --dry-run) dry_run=true; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -215,6 +220,8 @@ while (( $# > 0 )); do
   esac
 done
 
+[[ "$compression_first" != true || "$compression_only" != true ]] \
+  || usage_error "--compression-first and --compression-only cannot be combined"
 (( ${#positional[@]} == 1 )) || usage_error "exactly one ENTRY_DIR is required"
 entry_dir="${positional[0]}"
 
@@ -296,6 +303,8 @@ elif [[ -n "$HP_ARCHIVE_URL" ]]; then
 elif [[ -e "$entry_dir/$HP_ARCHIVE" || -L "$entry_dir/$HP_ARCHIVE" ]]; then
   [[ -f "$entry_dir/$HP_ARCHIVE" && ! -L "$entry_dir/$HP_ARCHIVE" ]] \
     || die "declared ARCHIVE is not a regular file: $HP_ARCHIVE"
+elif [[ "$compression_first" == true ]]; then
+  die "--compression-first requires the submitted archive for comparison: provide $HP_ARCHIVE or declare an HTTPS ARCHIVE in entry.env"
 else
   source_only=true
 fi
@@ -309,6 +318,9 @@ execution_scope=full_submission
 if [[ "$compression_only" == true ]]; then
   execution_scope=compression_only
   judging_command+=(--compression-only)
+elif [[ "$compression_first" == true ]]; then
+  execution_scope=compression_first
+  judging_command+=(--compression-first)
 elif [[ "$source_only" == true ]]; then
   execution_scope=source_only
   judging_command+=(--source-only)
@@ -555,7 +567,7 @@ remote_sha256="$(ssh_remote "$(shell_join sha256sum "$remote_tmux_runner")" \
 transfer_dir="$(mktemp -d)"
 entry_transport="$transfer_dir/entry.tar.gz"
 hp_gcloud_entry_transport_make "$entry_dir" "$entry_transport" \
-  "$compression_only" "$HP_ENTRY_FORMAT" "$HP_ARCHIVE" "$HP_DECOMPRESSOR"
+  "$archive_transport" "$execution_scope" "$HP_ENTRY_FORMAT" "$HP_ARCHIVE" "$HP_DECOMPRESSOR"
 entry_transport_sha256="$(sha256sum -- "$entry_transport" | awk '{print $1}')"
 
 remote_entry_transport="$remote_home/entry-$stamp.tar.gz"

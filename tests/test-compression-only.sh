@@ -85,9 +85,14 @@ case "$worker" in
     printf 'generated diagnostic archive\n' > "$output"
     printf 'status=%s\n' "${TEST_COMPRESSION_STATUS:-PASS}" \
       > "$results/attempt/compression-entry/compression.env"
+    printf 'archive_retained=%s\n' "${TEST_RETAINED:-yes}" >> "$results/attempt/compression-entry/compression.env"
     [[ "${TEST_COMPRESSION_STATUS:-PASS}" == PASS ]] || exit 1
     ;;
-  qualify-archive.sh) echo 'UNEXPECTED DECOMPRESSION' >&2; exit 98 ;;
+  qualify-archive.sh)
+    [[ -n "${TEST_EXPECT_COMPARISON:-}" ]] || { echo 'UNEXPECTED DECOMPRESSION' >&2; exit 98; }
+    [[ "$results" == */generated-decompression ]] || exit 98
+    grep -qx "archive_sha256_comparison=$TEST_EXPECT_COMPARISON" "${results%/*}/checksum.env"
+    exit "${TEST_QUALIFIER_EXIT:-0}" ;;
   *) exit 97 ;;
 esac
 EOF
@@ -112,6 +117,58 @@ EOF
 printf 'source placeholder (never executed)\n' > "$test_root/entry/source.tar.gz"
 printf 'reference\n' > "$test_root/enwik9"
 export TEST_ENTRY="$test_root/entry" PATH="$test_root/bin:$PATH"
+
+# Exercise both archive formats, including digest equality (must not skip the
+# qualifier) and inequality (must neither run the submitted archive nor abort).
+(
+  cp -R "$TEST_ENTRY" "$test_root/first"
+  export TEST_ENTRY="$test_root/first"
+  for mode in match mismatch separate late partial qualifier-fails; do
+    export TEST_WORKER_LOG="$test_root/first-$mode.workers" TEST_EXPECT_COMPARISON=MISMATCH
+    export TEST_COMPRESSION_STATUS=PASS TEST_RETAINED=yes TEST_QUALIFIER_EXIT=0
+    if [[ "$mode" == match ]]; then
+      printf 'generated diagnostic archive\n' > "$TEST_ENTRY/archive9"
+      TEST_EXPECT_COMPARISON=MATCH
+    else
+      printf 'different submitted archive\n' > "$TEST_ENTRY/archive9"
+    fi
+    if [[ "$mode" == separate ]]; then
+      sed -i 's/ENTRY_FORMAT=self-extracting/ENTRY_FORMAT=separate-decompressor/;s/ARCHIVE_FORMAT=executable/ARCHIVE_FORMAT=data/' "$TEST_ENTRY/entry.env"
+      printf '%s\n' DECOMPRESSOR=decomp9 DECOMPRESSOR_FORMAT=executable DECOMPRESSOR_ARGUMENTS=decomp9.args >> "$TEST_ENTRY/entry.env"
+    fi
+    if [[ "$mode" == late || "$mode" == partial ]]; then TEST_COMPRESSION_STATUS=FAIL_TIME; fi
+    if [[ "$mode" == partial ]]; then TEST_RETAINED=no; fi
+    if [[ "$mode" == qualifier-fails ]]; then TEST_QUALIFIER_EXIT=1; fi
+    rc=0
+    "$repo/judging_assistance.sh" --compression-first --expected-size 10 --disk-limit-bytes 1000 \
+      --work-root "$test_root/work" --results "$test_root/first-$mode-results" "$TEST_ENTRY" "$test_root/enwik9" \
+      > "$test_root/first-$mode.log" 2>&1 || rc=$?
+    runs=("$test_root/first-$mode-results"/full-*)
+    run="${runs[0]}"
+    grep -qx 'evaluation_scope=compression_first' "$run/final.env"
+    if [[ "$mode" == partial ]]; then
+      [[ "$rc" != 0 && ! -e "$run/checksum.env" ]] || fail 'incomplete archive used for comparison'
+      ! grep -q '^qualify-archive.sh' "$TEST_WORKER_LOG" || fail 'incomplete archive qualified'
+      continue
+    fi
+    grep -q "Archive SHA-256: $TEST_EXPECT_COMPARISON" "$test_root/first-$mode.log"
+    grep -qx "submitted_archive_sha256=$(sha256sum < "$TEST_ENTRY/archive9" | cut -d' ' -f1)" "$run/checksum.env"
+    grep -qx "generated_archive_sha256=$(sha256sum < "$run/generated/archive9" | cut -d' ' -f1)" "$run/checksum.env"
+    [[ "$(grep -Ec '^qualify-archive.sh' "$TEST_WORKER_LOG")" == 1 ]] || fail 'expected exactly one decompression'
+    if [[ "$mode" == match || "$mode" == mismatch ]]; then
+      grep -q "^qualify-archive.sh .*--executable archive9 $run/execution/generated-archive " "$TEST_WORKER_LOG"
+      cmp "$run/generated/archive9" "$run/execution/generated-archive/archive9"
+    else
+      grep -q "^qualify-archive.sh .*--payload-file $run/generated/archive9 .* $run/execution/rebuilt " "$TEST_WORKER_LOG"
+    fi
+    grep -q "Submitted vs generated SHA-256: $TEST_EXPECT_COMPARISON" "$run/final-report.txt"
+    if [[ "$mode" == late || "$mode" == qualifier-fails ]]; then
+      [[ "$rc" != 0 ]] && grep -qx 'technical_verdict=FAIL' "$run/final.env" || fail 'lost phase failure'
+    else
+      [[ "$rc" == 0 ]] && grep -qx 'technical_verdict=COMPRESSION_FIRST_PASS' "$run/final.env" || fail 'unexpected verdict'
+    fi
+  done
+)
 
 # Real one-argument front end, with the explicit three-argument compression
 # worker still stubbed. Exercise without a prior Results tree or a paid run.

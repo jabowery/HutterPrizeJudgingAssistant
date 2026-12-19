@@ -111,6 +111,21 @@ always decompresses and verifies the generated archive. It records
 `SOURCE_ONLY_PASS`, not a full technical judging verdict, because no submitted
 archive was qualified.
 
+To compare against a submitted archive **without running it**, use:
+
+```bash
+./judging_assistance.sh --compression-first ../HutterPrizeSubmissions/NAME
+```
+
+This rebuilds the compressor and compresses `enwik9`. It then prints both archive
+SHA-256 values and `MATCH` or `MISMATCH`, and saves them in the run's
+`checksum.env`. In either case it decompresses the **generated** archive and
+checks the output byte-for-byte against `enwik9`. The submitted archive must be
+present in the entry directory. A mismatch is reported separately from the
+generated archive's qualification verdict. If compression exceeds a formal
+limit but finishes and exports a complete archive, the comparison and
+decompression still run; the compression failure remains on record.
+
 ## Optional Google Cloud host
 
 `launch-cloud-judging.sh` provides the complete setup path for a disposable
@@ -315,6 +330,12 @@ Only the new cloud host's Geekbench score is used by default; a desktop
 calibration is not reused. The instance remains allocated after the run;
 retrieve the archive and evidence before deleting it.
 
+To compare archives and then qualify the **generated** archive on the same
+16 GiB host, use `--compression-first` in place of `--compression-only` in
+the command above. The launcher requires a local submitted archive or an
+HTTPS `ARCHIVE` in `entry.env`; if neither is supplied, it stops before
+provisioning. Add `--dry-run` to preview the remote command without renting a VM.
+
 The 200 GB boot-disk default is intentional. The worker must still have the
 full 100 GB run allowance free after the operating system, Docker images,
 dependency layers, repository, inputs, and retained evidence have consumed
@@ -341,8 +362,8 @@ persistent boot disk. Local SSD contents are lost when the instance stops or
 is deleted; this is appropriate for the disposable work tree, not for evidence.
 The option cannot be combined with `--remote-work-root`.
 
-If the artifact named by `ARCHIVE` in `entry.env` is absent, the launcher
-automatically selects `--source-only`: it builds the compressor, compresses
+By default, if `entry.env` provides neither a local archive nor an archive URL,
+the launcher selects `--source-only`: it builds the compressor, compresses
 `enwik9`, and then qualifies the generated archive. If that artifact is
 present, it runs the full submitted-archive workflow. The launcher prints the
 exact commands to attach to tmux, retrieve results, and delete the instance.
