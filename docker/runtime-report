@@ -341,12 +341,40 @@ hp_emit_runtime_status() {
   fi
 
   hp_projection_notice "$hp_rr_projection_available" "$hp_rr_projection_overflow"
+  # Entrant telemetry is independent of supervisor projections, notices and
+  # verdicts. Keep the original sample time when polling an unchanged value.
+  local entrant_sample bp written estimate entrant_finish=unavailable entrant_margin=unavailable
+  local entrant_text="" eta=unavailable margin_text=unavailable
+  if [[ -n "${report_dir:-}" ]] && entrant_sample=$(hp_entrant_sample "$report_dir/stderr.log"); then
+    read -r bp written <<< "$entrant_sample"
+    if [[ "$bp" != "${hp_last_entrant_bp:-}" ]]; then
+      hp_last_entrant_bp=$bp
+      hp_last_entrant_epoch=$hp_rr_now_epoch
+      if [[ "$written" =~ ^[1-9][0-9]{0,10}$ ]] && (( written >= hp_rr_start_epoch && written <= hp_rr_now_epoch )); then
+        hp_last_entrant_epoch=$written
+      fi
+    fi
+  fi
+  if [[ -n "${hp_last_entrant_bp:-}" ]]; then
+    if estimate=$(hp_entrant_estimate "$hp_last_entrant_bp" "$hp_last_entrant_epoch" \
+        "$hp_rr_start_epoch" "$hp_rr_deadline_epoch" "$hp_rr_now_epoch"); then
+      read -r entrant_finish entrant_margin <<< "$estimate"
+      eta=$(date -u -d "@$entrant_finish" +%FT%TZ)
+      margin_text=$(hp_format_signed_hms_runtime "$entrant_margin")
+    fi
+    printf -v entrant_text ' phase=%s entrant-progress=%d.%02d%% entrant-observed-utc=%s entrant-sample-age=%s entrant-estimated-finish-utc=%s entrant-projected-margin=%s' \
+      "${runtime_phase:-unknown}" "$((hp_last_entrant_bp/100))" "$((hp_last_entrant_bp%100))" \
+      "$(date -u -d "@$hp_last_entrant_epoch" +%FT%TZ)" \
+      "$(hp_format_hms_runtime "$((hp_rr_now_epoch >= hp_last_entrant_epoch ? hp_rr_now_epoch-hp_last_entrant_epoch : 0))")" "$eta" "$margin_text"
+  fi
   if [[ -n "$hp_rr_status_file" ]]; then
     hp_rr_status_temporary="${hp_rr_status_file}.tmp.$$"
     {
       printf 'sample_epoch=%s\n' "$hp_rr_now_epoch"
       printf 'wall_elapsed_seconds=%s\n' "$hp_rr_elapsed_seconds"
       printf 'allowance_seconds=%s\n' "$hp_rr_allowance_seconds"
+      printf 'entrant_progress_bp=%s\nentrant_sample_epoch=%s\nentrant_finish_epoch=%s\nentrant_margin_seconds=%s\n' \
+        "${hp_last_entrant_bp:-unavailable}" "${hp_last_entrant_epoch:-unavailable}" "$entrant_finish" "$entrant_margin"
       printf 'output_bytes=%s\n' "$hp_rr_output_bytes"
       printf 'expected_output_bytes=%s\n' "$hp_rr_expected_output_bytes"
       printf 'output_projected_total_seconds=%s\n' \
@@ -369,15 +397,18 @@ hp_emit_runtime_status() {
     mv -- "$hp_rr_status_temporary" "$hp_rr_status_file"
   fi
 
-  printf 'STATUS: wall-elapsed=%s wall-remaining=%s cpu-used=%s disk=%s/%s cgroup-current=%s/%s output=%s expected-output-bytes=%s linear-progress=%s linear-projected-total=%s linear-projected-margin=%s read-cursor=%s read-linear-progress=%s read-linear-projected-total=%s read-linear-projected-margin=%s\n' \
+  local growth_basis=output-growth
+  if [[ "${runtime_phase:-}" == compression ]]; then growth_basis=archive-growth; fi
+  printf 'STATUS: wall-elapsed=%s wall-remaining=%s%s cpu-used=%s disk=%s/%s cgroup-current=%s/%s output=%s byte-projection-basis=%s expected-output-bytes=%s linear-progress=%s linear-projected-total=%s linear-projected-margin=%s read-cursor=%s read-linear-progress=%s read-linear-projected-total=%s read-linear-projected-margin=%s\n' \
     "$(hp_format_hms_runtime "$hp_rr_elapsed_seconds")" \
     "$(hp_format_hms_runtime "$hp_rr_remaining_seconds")" \
+    "$entrant_text" \
     "$hp_rr_cgroup_cpu_current_usec" \
     "$(hp_format_gb_runtime "$hp_rr_disk_bytes")" \
     "$(hp_format_gb_runtime "$hp_rr_disk_limit_bytes")" \
     "$hp_rr_cgroup_current" \
     "$(hp_format_gib_runtime "$hp_rr_cgroup_limit_bytes")" \
-    "$hp_rr_output_state" \
+    "$hp_rr_output_state" "$growth_basis" \
     "$hp_rr_expected_output_bytes" \
     "$hp_rr_progress" \
     "$hp_rr_projected_seconds" \

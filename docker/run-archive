@@ -4,6 +4,7 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 source /usr/local/lib/hutter-runtime-report
+source /usr/local/lib/entrant-progress.sh
 
 readonly expected_size="${EXPECTED_SIZE:-1000000000}"
 readonly expected_output="${EXPECTED_OUTPUT:-}"

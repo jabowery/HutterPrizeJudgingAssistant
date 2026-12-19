@@ -21,6 +21,7 @@ source "$project_dir/lib/resource-units.sh"
 [[ "$(hp_format_hms 360000)" == "100:00:00" ]]
 
 source "$project_dir/docker/runtime-report"
+source "$project_dir/lib/entrant-progress.sh"
 source "$project_dir/lib/runtime-handoff.sh"
 [[ "$(hp_format_gib_runtime 10737418240)" == "10 GiB" ]]
 [[ "$(hp_format_gb_runtime 100000000000)" == "100 GB" ]]
@@ -54,6 +55,45 @@ rm -f -- "$projection_output"
 [[ "$projection_status_line" =~ linear-projected-total=[0-9]+:[0-9]{2}:[0-9]{2} \
     && "$projection_status_line" =~ linear-projected-margin=[+-][0-9]+:[0-9]{2}:[0-9]{2} ]] \
   || { echo "runtime status did not calculate linear wall-time projection" >&2; exit 1; }
+
+# Sample the entrant independently of byte growth and the supervisor clock.
+(
+  report_dir=$(mktemp -d)
+  trap 'rm -rf -- "$report_dir"' EXIT
+  runtime_phase=compression
+  sample_now=1700000500
+  date() { if [[ "$*" == +%s ]]; then echo "$sample_now"; else command date "$@"; fi; }
+  hp_find_runtime_read_cursor() { return 1; }
+  log="$report_dir/stderr.log"
+  # 21.60% at 216 seconds => 1000 seconds total, even at a later poll.
+  printf 'progress 21.50 %%\r\nprogress 21.60 %%\r\n' > "$log"
+  touch -d @1700000216 "$log"
+  emit() { hp_emit_runtime_status 1700000000 1700001100 0 1000 1000 "$report_dir/output" unavailable 100 "$report_dir" "$report_dir/status"; }
+  truncate -s 10 "$report_dir/output"
+  emit 2>"$report_dir/display"
+  grep -Fq 'phase=compression entrant-progress=21.60% entrant-observed-utc=2023-11-14T22:16:56Z entrant-sample-age=00:04:44 entrant-estimated-finish-utc=2023-11-14T22:30:00Z entrant-projected-margin=+00:01:40' "$report_dir/display"
+  grep -q 'linear-progress=10.00%' "$report_dir/display"
+  grep -qx 'projection_overflow=yes' "$report_dir/status" # independent of entrant's optimistic estimate
+  printf '%s\n' 'diagnostic message' 'progress 101 %' 'progress 3e1 %' >> "$log"
+  printf 'progress 99.99 %%' >> "$log"  # incomplete
+  [[ "$(hp_entrant_sample "$log")" == '2160 unknown' ]]
+  sample_now=1700000600
+  emit 2>"$report_dir/display"
+  grep -q 'entrant-sample-age=00:06:24' "$report_dir/display"
+  grep -qx 'entrant_finish_epoch=1700001000' "$report_dir/status"
+  printf '\nprogress 0 %%\n' >> "$log"
+  emit 2>"$report_dir/display"
+  grep -q 'entrant-progress=0.00%' "$report_dir/display"
+  grep -qx 'entrant_finish_epoch=unavailable' "$report_dir/status"
+  # Truncating the tail must not turn a malformed long record into a valid one.
+  printf 'xprogress 88.00 %%\n' > "$log"
+  truncate -s 65537 "$log"
+  if hp_entrant_sample "$log"; then exit 1; fi
+  printf 'progress 100 %%\r' > "$log"
+  [[ "$(hp_entrant_sample "$log")" == '10000 '* ]]
+  ln -s "$log" "$report_dir/link"
+  if hp_entrant_sample "$report_dir/link"; then exit 1; fi
+)
 
 cursor_dir="$(mktemp -d)"
 cursor_input="$cursor_dir/staged-input"

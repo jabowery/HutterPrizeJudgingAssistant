@@ -35,6 +35,7 @@ COPY docker/run-compressor /usr/local/bin/run-compressor
 COPY docker/prepare-entry /usr/local/bin/prepare-entry
 COPY docker/validate-executable /usr/local/bin/validate-executable
 COPY docker/runtime-report /usr/local/lib/hutter-runtime-report
+COPY lib/entrant-progress.sh /usr/local/lib/entrant-progress.sh
 COPY --from=launcher-build /exec-once /usr/local/bin/exec-once
 COPY --from=launcher-build /mincore-residency /usr/local/bin/mincore-residency
 

@@ -9,6 +9,8 @@ hp_cloud_run_controls_create() (
   mkdir -p -- "$(dirname -- "$directory")"
   mkdir -- "$directory"
   mkdir -- "$directory/_tools"
+  mkdir -- "$directory/_tools/lib"
+  cp -- "$repo/lib/entrant-progress.sh" "$directory/_tools/lib/"
   cp -- "$repo/scripts/cloud-run-control.sh" "$directory/_tools/"
   cp -- "$repo/judging-status.sh" "$directory/_tools/"
   cp -- "$repo/scripts/watch-cloud-judging.sh" "$directory/_tools/"

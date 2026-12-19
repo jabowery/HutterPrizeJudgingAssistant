@@ -309,6 +309,15 @@ For a self-extracting entry, the archive receives no arguments and must create
 `DECOMPRESSED_OUTPUT`. For a separate-decompressor entry, the declared archive
 data and arguments are staged beside `DECOMPRESSOR`.
 
+### Optional progress reports
+
+During either timed phase, the program may write and flush a line such as
+`progress 21.60 %` to **stderr**. Report the percentage of the **whole
+invocation** completed, from 0 to 100 with up to two decimal places. End each
+record with a newline or carriage return. A report is optional and has no
+effect on qualification. It lets the operator estimate a UTC finish time
+without mistaking archive growth for the fraction of work completed.
+
 ## 8. Score and human review
 
 The technical report proposes the official standard or Relaxations formula,

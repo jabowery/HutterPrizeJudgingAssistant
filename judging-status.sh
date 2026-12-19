@@ -92,6 +92,28 @@ emit_env() {
   return 0
 }
 
+# Old workers did not record entrant progress in runtime-status.env. Read
+# only a bounded tail from the matching live attempt on its execution host.
+# A copied log's mtime is not evidence of when the entrant wrote a line.
+legacy_entrant_sample() {
+  local dir=$1 observed bp sample started deadline now projected finish margin file
+  sample=$(hp_entrant_sample "$dir/stderr.log") || return 0
+  read -r bp observed <<< "$sample"
+  printf 'entrant_progress_bp=%s\n' "$bp"
+  for file in started_epoch deadline_epoch; do
+    [[ -f "$dir/$file" && ! -L "$dir/$file" ]] || return 0
+  done
+  IFS= read -r -n 12 started < "$dir/started_epoch" || return 0
+  IFS= read -r -n 12 deadline < "$dir/deadline_epoch" || return 0
+  now=$(date +%s)
+  [[ "$observed" =~ ^[1-9][0-9]{0,10}$ && "$started" =~ ^[1-9][0-9]{0,10}$ ]] \
+    && (( started <= observed && observed <= now )) || return 0
+  printf 'entrant_sample_epoch=%s\n' "$observed"
+  projected=$(hp_entrant_estimate "$bp" "$observed" "$started" "$deadline" "$now") || return 0
+  read -r finish margin <<< "$projected"
+  printf 'entrant_finish_epoch=%s\nentrant_margin_seconds=%s\n' "$finish" "$margin"
+}
+
 # Called on the execution host, including when this script is streamed over
 # SSH. Never exec in a container or trust a log/mtime to identify a process.
 worker_liveness() {
@@ -285,6 +307,13 @@ local_snapshot() {
       done
       if [[ -z "$live_file" ]]; then live_file="$(latest_file "$run_dir" runtime-status.env)"; fi
       emit_env "$phase-live" "$live_file"
+      if [[ "$report_only" != true && "$host_matches" == true && -n "$run_dir" && -n "$live_file" &&
+          -z "$(value "$live_file" entrant_progress_bp)" ]]; then
+        for candidate in "$run_dir"/*/report; do
+          [[ "$candidate/runtime-status.env" == "$live_file" && ! -L "$candidate" && ! -L "${candidate%/*}" ]] || continue
+          legacy_entrant_sample "$candidate"
+        done
+      fi
     done
     # Only read completed, retained artifacts when explicitly making a report.
     # Ordinary polling reads recorded digests and does not warm artifact caches.
@@ -448,12 +477,25 @@ local_snapshot() {
         if(data[stages[i],"status"]!="") continue
         s=stages[i] "-live"; if(data[s,"sample_epoch"]=="") continue
         print "\n" stages[i] " (last sample age " hms(now-data[s,"sample_epoch"]) "):"
+        bp=data[s,"entrant_progress_bp"]
+        if(bp ~ /^[0-9]+$/ && bp+0<=10000) {
+          observed=data[s,"entrant_sample_epoch"]; finish=data[s,"entrant_finish_epoch"]; margin=data[s,"entrant_margin_seconds"]
+          printf "  %s reports %.2f%%", (i==8?"Compressor":"Decompressor"), bp/100
+          if(observed ~ /^[0-9]+$/ && observed+0<=now+0) printf " (observed %s; age %s)",strftime("%Y-%m-%dT%H:%M:%SZ",observed,1),hms(now-observed)
+          else printf " (sample time unknown)"
+          if(finish ~ /^[0-9]+$/ && margin ~ /^-?[0-9]+$/)
+            printf "; linear estimated finish %s; deadline margin %s%s",strftime("%Y-%m-%dT%H:%M:%SZ",finish,1),(margin+0>=0?"+":""),hms(margin)
+          else printf "; estimated finish unavailable"
+          print ""
+        }
         print "  Wall elapsed " hms(data[s,"wall_elapsed_seconds"]) "; allowance " hms(data[s,"allowance_seconds"])
-        print "  Output " data[s,"output_bytes"] " / " data[s,"expected_output_bytes"] " bytes"
+        written=data[s,"output_bytes"]; expected=data[s,"expected_output_bytes"]
+        print "  " (i==8?"Archive growth":"Output growth") ": " written " / " expected " bytes" \
+          (numeric(written) && numeric(expected) && expected+0>0 ? sprintf(" (%.2f%%)",100*written/expected) : "")
         basis=data[s,"projection_basis"]; prefix=basis=="read-cursor"?"read":"output"
         if(data[s,"projection_available"]=="yes") {
           print "  Linear projected total " hms(data[s,prefix "_projected_total_seconds"]) "; margin " hms(data[s,prefix "_projected_margin_seconds"]) " (basis: " basis ")"
-        } else print "  Projection unavailable — completion time cannot be estimated"
+        } else print "  Output/read-cursor projection unavailable"
       }
       if(nlog) {
         print "\nWorkflow log telemetry (last observed, may be stale):"
@@ -464,6 +506,8 @@ local_snapshot() {
           for(j=7;j<=9;j++) if(data[stages[j],"status"]!="" && data[stages[j] "-live","wall_elapsed_seconds"]!="" && fields["wall-elapsed"]==hms(data[stages[j] "-live","wall_elapsed_seconds"])) completed=1
           if(completed) continue
           print "  " fields["output"] "; elapsed " fields["wall-elapsed"] "; remaining " fields["wall-remaining"]
+          if(fields["entrant-progress"] ~ /^[0-9]+[.][0-9][0-9]%$/)
+            print "    Entrant reported " fields["entrant-progress"] " at " fields["entrant-observed-utc"] "; estimated finish " fields["entrant-estimated-finish-utc"] "; margin " fields["entrant-projected-margin"]
           print "    Output-based progress " fields["linear-progress"] "; projected total " fields["linear-projected-total"] "; margin " fields["linear-projected-margin"]
           if(fields["read-linear-progress"]!="unavailable" && fields["read-linear-progress"]!="")
             print "    Read-cursor progress " fields["read-linear-progress"] "; projected total " fields["read-linear-projected-total"] "; margin " fields["read-linear-projected-margin"]
@@ -523,11 +567,15 @@ snapshot() {
     "$remote_path" "$log" "$report_flag" "$remote_path" "$log" "$report_flag"
   if ! gcloud compute ssh "$instance" --zone="$zone" --project="$project" --quiet \
       --ssh-flag=-oConnectTimeout=15 --ssh-flag=-oServerAliveInterval=15 --ssh-flag=-oServerAliveCountMax=2 \
-      --command="$remote_command" < "${BASH_SOURCE[0]}"; then
+      --command="$remote_command" < <(declare -f hp_entrant_sample hp_entrant_estimate; cat -- "${BASH_SOURCE[0]}"); then
     printf 'Live check %s: UNKNOWN — cloud status query failed; previous samples are not current.\n' "$(date -u +%FT%TZ)" >&2
     [[ -n "$interval" ]] || return 1
   fi
 }
+# SSH runs the script via bash -s with the two trusted helper functions prefixed.
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+  source "$(dirname -- "${BASH_SOURCE[0]}")/lib/entrant-progress.sh"
+fi
 if [[ -n "$interval" ]]; then trap 'exit 130' INT; trap 'exit 143' TERM; fi
 while :; do
   snapshot

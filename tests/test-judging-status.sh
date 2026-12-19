@@ -148,6 +148,31 @@ output="$(PATH="$test_root/bin:$PATH" bash "$project_dir/judging-status.sh" \
   --instance hpja-c2d8 --project test-project --zone africa-south1-a \
   --remote-results "$test_root/Results")"
 [[ "$output" == *'SUBMITTED '*'/execution/submitted/archive9'* ]] || fail 'remote streamed query failed'
+# Exercise the streamed reader from the new checkout against an unchanged old
+# worker. No helper or status script is installed on the simulated cloud host.
+(
+  run_results="$test_root/legacy/full-live"
+  report="$run_results/compression/attempt/compression-entry/report"
+  mkdir -p "$report"
+  hp_judging_state_write compression
+  printf '1700000000\n' > "$report/started_epoch"
+  printf '1700001100\n' > "$report/deadline_epoch"
+  printf 'progress 21.60 %%\n' > "$report/stderr.log"
+  touch -d @1700000216 "$report/stderr.log"
+  printf 'sample_epoch=1700000500\nwall_elapsed_seconds=500\nallowance_seconds=1100\n' > "$report/runtime-status.env"
+  remote() { PATH="$test_root/bin:$PATH" bash "$project_dir/judging-status.sh" \
+    --instance hpja-c2d8 --project test-project --zone africa-south1-a --remote-results "$run_results"; }
+  out=$(remote)
+  [[ "$out" == *'Compressor reports 21.60% (observed 2023-11-14T22:16:56Z; age '*'; linear estimated finish 2023-11-14T22:30:00Z; deadline margin +00:01:40'* ]]
+  printf 'unrelated later message\n' >> "$report/stderr.log"
+  [[ "$(remote)" == *'Compressor reports 21.60% (sample time unknown); estimated finish unavailable'* ]]
+  # A recorded worker sample takes precedence over file mtimes / other text.
+  decoder="$run_results/generated-decompression/attempt/generated/report"
+  mkdir -p "$decoder"
+  cp "$report/runtime-status.env" "$decoder/runtime-status.env"
+  printf 'entrant_progress_bp=5000\nentrant_sample_epoch=1700000100\nentrant_finish_epoch=1700000200\nentrant_margin_seconds=-30\n' >> "$decoder/runtime-status.env"
+  [[ "$(remote)" == *'Decompressor reports 50.00%'*'2023-11-14T22:16:40Z; deadline margin -00:00:30'* ]]
+)
 printf 'instance_name=hpja-c2d8\nproject=test-project\nzone=africa-south1-a\nremote_log=%s/Results/cloud-test.log\n' \
   "$test_root" > "$test_root/launch.env"
 if PATH="$test_root/bin:$PATH" bash "$project_dir/judging-status.sh" --launch-record "$test_root/launch.env" \

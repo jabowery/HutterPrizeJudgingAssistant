@@ -250,7 +250,23 @@ cumulative cgroup CPU time as utilization telemetry, allocated work storage,
 current cgroup memory, and the declared output artifact's current size. For
 decompression, the expected output is the declared corpus size. For a full
 submission's rebuilt compression, the submitted archive size supplies the
-reference endpoint. Once the executable creates a nonempty output, the status
+reference endpoint. When stderr includes a complete line such as
+`progress 21.60 %`, status and watch show the entrant's own percentage,
+when it was observed, sample age, linear estimated UTC finish, and signed
+deadline margin. The estimate uses elapsed wall time **at the sample** divided
+by its fraction complete. Re-reading an unchanged value does not move the
+worker's ETA. Entrant telemetry never changes resource notices, verdicts, or
+whether a worker continues. The separate byte-based estimate measures output
+growth, not the entrant's reported progress.
+
+For a cloud run already in progress on an older image, use the **updated
+checkout's** `./judging-status.sh --launch-record /path/to/launch.env --watch 60`.
+It reads a bounded tail of that attempt's stderr without changing the VM or
+restarting the worker. It uses the last write time only if the progress record
+ends the live log; otherwise it reports the percentage without an ETA. The
+original run's `watch.sh` still uses its saved version.
+
+Once the executable creates a nonempty output, the status
 also reports byte progress, linearly projected total wall time, and projected
 margin against the allowance. If the output does not yet exist, the supervisor
 also looks for the largest regular input file being consumed sequentially
