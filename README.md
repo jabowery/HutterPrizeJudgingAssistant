@@ -144,12 +144,13 @@ handled:
 
 1. Lists all zones offering the requested machine type, prints the candidate
    list, and tries them until an instance can be allocated. The default machine
-   type is `t2d-standard-8`. Use `--region` to restrict discovery or repeated
+   type is `c2d-highmem-2`; use `--machine-type` to override it.
+   Use `--region` to restrict discovery or repeated
    `--zone` arguments to supply an ordered list of candidates. Each attempt
    retains the requested machine type and Local SSD selection.
-2. Creates a Shielded Ubuntu 24.04 instance with a 200 GB SSD, enough RAM for
-   two 16 GiB execution environments, no attached service account, and no
-   OAuth scopes.
+2. Creates a Shielded Ubuntu 24.04 instance with a 200 GB SSD, no attached
+   service account, and no OAuth scopes. The default host runs one timed worker
+   at a time; select a host with at least 32 GiB RAM for adaptive parallel runs.
 3. Applies Ubuntu updates, reboots into the updated kernel, and installs Docker,
    Git LFS, tmux, and the ordinary host utilities.
 4. Clones and records the selected judging-system revision and transfers the
@@ -457,7 +458,6 @@ utility:
 ```bash
 ./provision-gcp-instance.sh \
   --name hutter-judging-node \
-  --machine-type t2d-standard-8 \
   --region us-central1 \
   --boot-disk-size 200GB
 ```

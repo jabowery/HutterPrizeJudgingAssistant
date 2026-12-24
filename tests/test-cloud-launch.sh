@@ -10,13 +10,6 @@ fail() {
   exit 1
 }
 
-grep -q '^machine_type=t2d-standard-8$' \
-  "$project_dir/launch-cloud-judging.sh" \
-  || fail "cloud launcher does not default to the 32 GiB adaptive shape"
-grep -q '^machine_type=t2d-standard-8$' \
-  "$project_dir/provision-gcp-instance.sh" \
-  || fail "cloud provisioner does not default to the 32 GiB adaptive shape"
-
 fake_bin="$test_root/bin"
 mkdir -p -- "$fake_bin"
 cat > "$fake_bin/gcloud" <<'EOF'
@@ -123,6 +116,8 @@ selected_zone="$(
 )" || fail "explicit regional discovery failed"
 [[ "$selected_zone" == us-central1-b ]] \
   || fail "regional discovery did not return the successful zone"
+grep -q 'instances create regional-test .*--machine-type=c2d-highmem-2 ' "$region_log" \
+  || fail "provisioner did not request the default c2d-highmem-2"
 grep -q 'machine-types list .*zone~\^us-central1-' "$region_log" \
   || fail "regional discovery did not apply the requested filter"
 if grep -q 'instances create.*--zone=us-east1-b' "$region_log"; then
@@ -227,6 +222,8 @@ printf 'archive\n' > "$full_entry/archive9"
 full_plan="$test_root/full-plan"
 "$project_dir/launch-cloud-judging.sh" --dry-run \
   "$full_entry" > "$full_plan"
+grep -qx 'machine_type=c2d-highmem-2' "$full_plan" \
+  || fail "launcher did not default to c2d-highmem-2"
 grep -q '^archive_present=yes$' "$full_plan" \
   || fail "launcher did not detect a submitted archive"
 grep -q '^execution_mode=full_submission$' "$full_plan" \

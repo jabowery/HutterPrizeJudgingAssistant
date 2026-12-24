@@ -13,7 +13,7 @@ readonly canonical_enwik9_sha256=159b85351e5f76e60cbe32e04c677847a9ecba3adc79add
 
 instance_name=hutter-judging-node
 project=""
-machine_type=t2d-standard-8
+machine_type=c2d-highmem-2
 region=""
 boot_disk_size=200GB
 boot_disk_type=pd-ssd
@@ -68,7 +68,7 @@ separate submission directory on the cloud host, never into the cloned repo.
 Cloud options:
   --instance-name NAME       Default: hutter-judging-node
   --project PROJECT          Default: active gcloud project
-  --machine-type TYPE        Default: t2d-standard-8
+  --machine-type TYPE        Default: c2d-highmem-2
   --region REGION            Restrict discovery to this region (default: all regions)
   --zone ZONE                Candidate zone; repeat to set an explicit order
   --boot-disk-size SIZE      Default: 200GB
